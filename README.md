@@ -1,5 +1,7 @@
 # Ultra-Low-Latency Order Book and Market Data Pipeline
 
+[![License: MIT](https://img.shields.io/github/license/ruxhme/ultra-low-latency-order-book)](LICENSE)
+
 A C++20 project built around three related but separate components:
 
 1. A single-writer limit order book that applies add, cancel, and replace commands with price-time priority.
@@ -174,3 +176,7 @@ src/net/nasdaq_ntf_client.cpp SoupBinTCP NTF login, heartbeat, report, and one-s
 src/ntf_main.cpp          NTF-only command-line interface; never accepts production credentials by name
 src/main.cpp              Demo, direct/threaded benchmarks, live WebSocket, and multicast CLI
 ```
+
+## License
+
+This repository's original code is licensed under the [MIT License](LICENSE). Third-party dependencies and their notices remain under their respective licenses.
