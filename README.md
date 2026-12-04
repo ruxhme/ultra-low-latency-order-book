@@ -6,7 +6,7 @@ A C++20 project built around three related but separate components:
 2. A UDP multicast receiver that decapsulates MoldUDP64, checks message sequencing, dispatches all 23 Nasdaq TotalView-ITCH 5.0 message types, and publishes fixed-size events across an SPSC ring.
 3. A public Coinbase Advanced Trade WebSocket adapter that builds a sequence-checked market-by-price book and decodes a deduplicated public-trade stream.
 
-The supplied architecture screenshots describe ITCH as an input to order execution. Nasdaq specifies TotalView-ITCH as an **outbound market data feed**. This project therefore keeps feed decoding separate from private order entry. The matching engine takes `Command` records; the feed handler emits `MarketEvent` records. See the [Nasdaq ITCH specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification.pdf).
+The original architecture brief treated ITCH as an input to order execution. Nasdaq defines TotalView-ITCH as an **outbound market data feed**, so this project keeps feed decoding separate from private order entry. The matching engine takes `Command` records; the feed handler emits `MarketEvent` records. See the [Nasdaq ITCH specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification.pdf).
 
 ## Architecture
 
