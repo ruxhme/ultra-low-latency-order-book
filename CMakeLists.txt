@@ -17,6 +17,8 @@ add_library(hft_core
     src/feed/itch.cpp
     src/feed/glimpse_snapshot.cpp
     src/feed/coinbase_l2.cpp
+    src/feed/binary_file.cpp
+    src/feed/itch_replay.cpp
     src/feed/moldudp64.cpp
     src/feed/pipeline.cpp
     src/feed/soupbintcp.cpp

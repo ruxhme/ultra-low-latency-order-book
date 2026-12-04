@@ -1,3 +1,4 @@
+#include "hft/feed/itch_replay.hpp"
 #include "hft/feed/pipeline.hpp"
 #include "hft/metrics/clock.hpp"
 #include "hft/metrics/histogram.hpp"
@@ -16,9 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -894,12 +897,112 @@ int run_listener(std::string_view group, std::uint64_t port, std::string_view in
     return 0;
 }
 
+const char* binary_file_status_name(hft::feed::BinaryFileStatus status) noexcept {
+    using hft::feed::BinaryFileStatus;
+    switch (status) {
+    case BinaryFileStatus::EndOfSession: return "end-of-session";
+    case BinaryFileStatus::MissingEndOfSession: return "missing-end-of-session";
+    case BinaryFileStatus::TruncatedLength: return "truncated-length";
+    case BinaryFileStatus::TruncatedPayload: return "truncated-payload";
+    case BinaryFileStatus::TrailingData: return "trailing-data";
+    case BinaryFileStatus::HandlerStopped: return "handler-stopped";
+    case BinaryFileStatus::IoError: return "io-error";
+    case BinaryFileStatus::InvalidHandler: return "invalid-handler";
+    }
+    return "unknown";
+}
+
+int run_itch_replay(std::string_view path, std::string_view symbol,
+                    std::uint32_t price_units_per_tick,
+                    std::uint64_t maximum_price_ticks,
+                    std::size_t maximum_live_orders) {
+    std::ifstream file;
+    std::istream* input = &std::cin;
+    if (path != "-") {
+        file.open(std::string(path), std::ios::binary);
+        if (!file) {
+            std::cerr << "could not open BinaryFILE input: " << path << '\n';
+            return 2;
+        }
+        input = &file;
+    }
+
+    const hft::feed::ItchReplayConfig config{
+        symbol, price_units_per_tick, maximum_price_ticks, maximum_live_orders};
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = hft::feed::replay_itch_binary_file(*input, config);
+    const auto elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+
+    if (result.status != hft::feed::ItchReplayStatus::Complete) {
+        switch (result.status) {
+        case hft::feed::ItchReplayStatus::BinaryFileError:
+            std::cerr << "BinaryFILE replay failed (status "
+                      << binary_file_status_name(result.binary_file_status) << ") after "
+                      << result.messages << " messages and " << result.bytes_read << " bytes\n";
+            break;
+        case hft::feed::ItchReplayStatus::MalformedMessage:
+            std::cerr << "malformed ITCH message at BinaryFILE record "
+                      << result.failure_message << '\n';
+            break;
+        case hft::feed::ItchReplayStatus::BookConstructionFailed:
+            std::cerr << "could not allocate the requested replay book at record "
+                      << result.failure_message << '\n';
+            break;
+        case hft::feed::ItchReplayStatus::BookInconsistent:
+            std::cerr << "order-book replay became inconsistent at record "
+                      << result.failure_message
+                      << "; verify the symbol, price scale, and complete-session input\n";
+            break;
+        case hft::feed::ItchReplayStatus::SymbolNotFound:
+            std::cerr << "symbol not found in ITCH Stock Directory messages: " << symbol << '\n';
+            break;
+        case hft::feed::ItchReplayStatus::InvalidConfiguration:
+            std::cerr << "invalid ITCH replay configuration\n";
+            break;
+        case hft::feed::ItchReplayStatus::Complete:
+            break;
+        }
+        return 1;
+    }
+
+    const auto messages_per_second = elapsed > 0.0
+        ? static_cast<double>(result.messages) / elapsed : 0.0;
+    std::cout << "itch_binaryfile status=complete messages=" << result.messages
+              << " decoded=" << result.decoded_messages
+              << " unknown_types=" << result.unknown_type_messages
+              << " bytes=" << result.bytes_read
+              << " elapsed_s=" << elapsed
+              << " messages_per_s=" << messages_per_second;
+    if (result.has_book) {
+        std::cout << " symbol=" << symbol << " stock_locate=" << result.stock_locate
+                  << " instrument_events=" << result.instrument_events
+                  << " book_events=" << result.book_events
+                  << " live_orders=" << result.book.live_orders << " best_bid=";
+        if (result.book.best_bid.present)
+            std::cout << result.book.best_bid.price_ticks << ':' << result.book.best_bid.quantity;
+        else
+            std::cout << "none";
+        std::cout << " best_ask=";
+        if (result.book.best_ask.present)
+            std::cout << result.book.best_ask.price_ticks << ':' << result.book.best_ask.quantity;
+        else
+            std::cout << "none";
+    } else {
+        std::cout << " book=not-requested";
+    }
+    std::cout << '\n';
+    return 0;
+}
+
 void usage(const char* program) {
     std::cout << "Usage:\n"
               << "  " << program << " demo\n"
               << "  " << program << " bench [pairs] [repetitions] [cpu]\n"
               << "  " << program << " bench-pipeline [pairs] [producer-cpu matcher-cpu]\n"
               << "  " << program << " bench-feed [packets]\n"
+              << "  " << program << " replay-itch <BinaryFILE|-> [--symbol SYMBOL]\n"
+              << "         [--price-units-per-tick N] [--max-price-ticks N] [--max-orders N]\n"
               << "  " << program << " live <product-id> [seconds]\n"
               << "  " << program << " listen <group> <port> [--interface IPV4]\n"
               << "         [--backup GROUP [--backup-port PORT] [--backup-interface IPV4]]\n"
@@ -982,6 +1085,64 @@ int main(int argc, char** argv) {
             return 2;
         }
         return run_feed_benchmark(packets);
+    }
+    if (mode == "replay-itch") {
+        if (argc < 3) {
+            usage(argv[0]);
+            return 2;
+        }
+        const std::string_view path(argv[2]);
+        std::string_view symbol{};
+        std::uint64_t price_units_per_tick{};
+        std::uint64_t maximum_price_ticks = 1'000'000;
+        std::uint64_t maximum_live_orders = 65'536;
+        bool have_symbol = false;
+        bool have_price_scale = false;
+        bool have_max_price = false;
+        bool have_max_orders = false;
+        for (int index = 3; index < argc;) {
+            const std::string_view option(argv[index]);
+            std::uint64_t value{};
+            if (option == "--symbol" && index + 1 < argc && !have_symbol &&
+                std::string_view(argv[index + 1]).size() <= 8U &&
+                !std::string_view(argv[index + 1]).empty()) {
+                symbol = argv[index + 1];
+                have_symbol = true;
+                index += 2;
+                continue;
+            }
+            if (option == "--price-units-per-tick" && index + 1 < argc &&
+                !have_price_scale && parse_u64(argv[index + 1], value) &&
+                value > 0 && value <= UINT32_MAX) {
+                price_units_per_tick = value;
+                have_price_scale = true;
+                index += 2;
+                continue;
+            }
+            if (option == "--max-price-ticks" && index + 1 < argc && !have_max_price &&
+                parse_u64(argv[index + 1], value) && value > 0 && value <= UINT32_MAX) {
+                maximum_price_ticks = value;
+                have_max_price = true;
+                index += 2;
+                continue;
+            }
+            if (option == "--max-orders" && index + 1 < argc && !have_max_orders &&
+                parse_u64(argv[index + 1], value) && value > 0 && value < UINT32_MAX) {
+                maximum_live_orders = value;
+                have_max_orders = true;
+                index += 2;
+                continue;
+            }
+            std::cerr << "invalid or repeated replay option: " << option << '\n';
+            return 2;
+        }
+        if (have_symbol != have_price_scale ||
+            (!have_symbol && (have_max_price || have_max_orders))) {
+            std::cerr << "symbol replay requires --price-units-per-tick; book sizing options require --symbol\n";
+            return 2;
+        }
+        return run_itch_replay(path, symbol, static_cast<std::uint32_t>(price_units_per_tick),
+                               maximum_price_ticks, static_cast<std::size_t>(maximum_live_orders));
     }
     if (mode == "listen") {
         if (argc < 4) {

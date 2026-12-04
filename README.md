@@ -44,6 +44,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Cache and thread topology | 64-byte `Command` and `MarketEvent`, cache-line-separated SPSC indices, producer/consumer demonstration, concurrent ring-order test. Linux CPU pinning is best-effort. |
 | Price and order storage | 64-bit integer ticks over a configured dense range, flat level arrays, hierarchical bitmap, intrusive order links, preallocated ID table; wide-tick test. |
 | Binary market-data pipeline | UDP multicast, Linux `recvmmsg`, MoldUDP64 sequencing and bounded retransmission recovery, all 23 ITCH 5.0 type IDs, 64-byte event ring, atomic packet batches, and a bounded ordered retry buffer for event-ring backpressure; every type, malformed-size, and retry path tested. |
+| Historical exchange-data replay | Streaming Nasdaq BinaryFILE framing, complete-session/truncation checks, ITCH decode, Stock Directory symbol lookup, and optional single-symbol book reconstruction; fixture tests cover scan-only and book modes. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -86,6 +87,8 @@ cmake --build build -j
 ./build/hft bench-pipeline 1000000
 ./build/hft bench-pipeline 1000000 2 3 # producer and matcher CPUs on Linux
 ./build/hft bench-feed 100000
+./build/hft replay-itch nasdaq_itch_sample.bin
+gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch - --symbol AAPL --price-units-per-tick 100
 ./build/hft live BTC-USD 60 # live public feed for 60 seconds
 ./build/hft live BTC-USD # run until Ctrl-C
 ./build/hft listen 239.1.2.3 19000 [--interface 192.0.2.20] \
@@ -130,6 +133,18 @@ Three unpinned `./build/hft bench-pipeline 1000000` runs measured 14.46–16.31 
 
 The listener expects a live IPv4 multicast feed carrying MoldUDP64 packets with ITCH 5.0 message bodies. It reports normalized-event counts by message class and stops on malformed input or unrecoverable sequence discontinuity. If the event ring is full, it holds complete datagrams in a bounded 64-packet retry buffer and retries them in sequence on incoming packets and idle polls; it stops if that buffer fills. Configure the correct recovery server for the selected channel; the feed socket is also used to send retransmission requests and receive unicast responses. Validate channel, routing, and instrument metadata before using a venue feed.
 
+### Offline Nasdaq ITCH BinaryFILE replay
+
+`replay-itch` reads Nasdaq's historical BinaryFILE wrapper as a stream, validates each two-byte big-endian message length, requires the zero-length end-of-session marker, and passes each ITCH message through the same decoder used by the live feed. It accepts an uncompressed file or standard input, so a compressed public sample can be streamed without a second full-size copy:
+
+```sh
+gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch -
+gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch - --symbol AAPL --price-units-per-tick 100
+./build/hft replay-itch nasdaq_itch_sample.bin --symbol AAPL --price-units-per-tick 100 --max-price-ticks 1000000 --max-orders 65536
+```
+
+Without `--symbol`, it validates and decodes the file and reports message types it does not recognize. With a symbol, it discovers the day's stock-locate value from the ITCH Stock Directory message, builds a bounded one-instrument book, and checks each matching order event. Set `--price-units-per-tick` from the instrument's tick-size metadata; the replay does not infer tick size from ITCH. The file's record ordinal is only a local replay identifier: BinaryFILE does not contain live MoldUDP64 sequence numbers. This path supports offline public sample analysis and decoder/book regression work; it does not subscribe to multicast, reproduce live packet loss/recovery, or connect to OUCH/NTF. Nasdaq publishes [sample ITCH files](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/) and the [BinaryFILE specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/binaryfile.pdf); its [NTF page](https://www.nasdaqtrader.com/Trader.aspx?id=TestingFacility) covers test-facility access.
+
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
 
 ### Recorded public-feed session
@@ -151,7 +166,7 @@ The listener expects a live IPv4 multicast feed carrying MoldUDP64 packets with 
 ```text
 include/hft/              Core records, book, ring, metrics, feed/network interfaces
 src/order_book.cpp        Matching and order lifecycle
-src/feed/                 MoldUDP64, ITCH/GLIMPSE/SoupBinTCP, SBE header, pipeline
+src/feed/                 MoldUDP64, ITCH/BinaryFILE replay, GLIMPSE/SoupBinTCP, SBE header, pipeline
 src/order_entry/ouch5.cpp Nasdaq OUCH 5.0 request and host response codec
 src/feed/coinbase_l2.cpp  Coinbase L2 JSON parser and sequence-checked book
 src/net/                  POSIX multicast receiver and Beast TLS/WebSocket client
