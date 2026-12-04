@@ -1,0 +1,161 @@
+# Ultra-Low-Latency Order Book and Market Data Pipeline
+
+A C++20 project built around three related but separate components:
+
+1. A single-writer limit order book that applies add, cancel, and replace commands with price-time priority.
+2. A UDP multicast receiver that decapsulates MoldUDP64, checks message sequencing, dispatches all 23 Nasdaq TotalView-ITCH 5.0 message types, and publishes fixed-size events across an SPSC ring.
+3. A public Coinbase Advanced Trade WebSocket adapter that builds a sequence-checked market-by-price book and decodes a deduplicated public-trade stream.
+
+The supplied architecture screenshots describe ITCH as an input to order execution. Nasdaq specifies TotalView-ITCH as an **outbound market data feed**. This project therefore keeps feed decoding separate from private order entry. The matching engine takes `Command` records; the feed handler emits `MarketEvent` records. See the [Nasdaq ITCH specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification.pdf).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  A[Order-entry producer] -->|64-byte Command| B[SPSC command ring]
+  B --> C[Single-writer matching engine]
+  C --> D[Executions]
+  E[UDP multicast] --> F[MoldUDP64 framing and sequence check]
+  E2[Backup UDP multicast] --> F
+  F --> G[ITCH 5.0 decoder]
+  G -->|64-byte MarketEvent| H[SPSC market-data ring]
+  H --> I[Feed consumer and optional one-instrument mirror]
+  J2[GLIMPSE snapshot ITCH messages] --> K2[Staged order-book restore]
+  K2 -->|G marker sequence cutoff| F
+  O[OUCH 5.0 order requests] --> P[SoupBinTCP framing codec]
+  P -. authorized port/credentials required .-> Q[Nasdaq OUCH host]
+  J[Coinbase public WebSocket] --> K{Channel decoder}
+  K -->|l2_data| L[Sequence-checked market-by-price book]
+  K -->|market_trades| M[Deduplicated public trades]
+  K -->|heartbeats| N[Feed liveness]
+```
+
+The book stores a configured dense tick window in flat arrays using 64-bit integer tick coordinates, uses a hierarchical bitmap to find the next occupied price, keeps FIFO orders in intrusive index-linked queues, and indexes order IDs with a preallocated open-addressed table. The book provisions its vectors in the constructor; `submit()` performs no heap allocation. A test instruments global allocation calls while exercising the hot path. One book instance owns one instrument and must be mutated by only one thread. Because price levels are dense arrays, memory use depends on the configured window width even though tick values themselves are 64-bit.
+
+The Coinbase adapter is a separate public market-data path. It subscribes to the documented `level2`, `market_trades`, and `heartbeats` channels, parses the `l2_data` snapshot/update envelope, and applies absolute per-price sizes. It rejects sequence regressions and discards local state on reconnect, then waits for fresh snapshots. It does not treat every numeric `sequence_num` jump as a loss: live messages showed jumps while the Level 2 channel continued delivering updates, and Coinbase documents that this channel guarantees delivery. Decimal prices and quantities use exact integer units at 1e-8 scale. The separate public-trade decoder filters products and duplicate trade IDs, checks sequence regressions, and reports the newest trade in each batch. The live adapter keeps a sorted market-by-price book; it does not convert aggregate depth into synthetic order IDs or mix it with ITCH market-by-order events. Coinbase documents the [public Advanced Trade endpoint and unauthenticated market-data channels](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-endpoints), [Level 2 snapshot/update semantics](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/level2), and [batched market trades](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/market-trades).
+
+The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specification. Add/execute/cancel/delete/replace messages become typed order payloads; trade and administrative messages are classified and their message-specific bytes are retained after the normalized common header. Unknown future types are ignored safely, while malformed sizes for known types fail closed. The `MarketEvent` remains exactly 64 bytes. ITCH Price(4) values stay integer encoded until instrument metadata maps them to the book's 64-bit tick coordinates. The generic SBE helper decodes only the standard 8-byte message header; message bodies require the venue's schema and generated codecs. This project selects the complete ITCH dispatcher rather than a venue-specific SBE codec. FIX describes SBE as a low-latency encoding with schema-defined layouts: [FIX SBE standard](https://www.fixtrading.org/standards/simple-binary-encoding-sbe).
+
+### Architecture plan coverage
+
+| Plan area | Implementation and verification |
+| --- | --- |
+| Single-writer matching engine | Price-time matching, IOC/GTC, partial fills, cancel/replace, preallocated order pool, no hot-path allocations; direct and randomized lifecycle tests. |
+| Cache and thread topology | 64-byte `Command` and `MarketEvent`, cache-line-separated SPSC indices, producer/consumer demonstration, concurrent ring-order test. Linux CPU pinning is best-effort. |
+| Price and order storage | 64-bit integer ticks over a configured dense range, flat level arrays, hierarchical bitmap, intrusive order links, preallocated ID table; wide-tick test. |
+| Binary market-data pipeline | UDP multicast, Linux `recvmmsg`, MoldUDP64 sequencing and bounded retransmission recovery, all 23 ITCH 5.0 type IDs, 64-byte event ring, atomic packet batches, and a bounded ordered retry buffer for event-ring backpressure; every type, malformed-size, and retry path tested. |
+| Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
+| Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
+| Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
+
+Nasdaq's TotalView product uses ITCH 5.0 for market data; its native order-entry protocol is OUCH 5.0. Nasdaq does not publish an SBE body schema for this TotalView feed, so this project decodes ITCH and retains only a generic SBE message-header helper. The project does not claim a venue-specific SBE body codec.
+
+On Linux the receiver batches datagrams with `recvmmsg`; macOS and other POSIX builds use a `poll`/`recv` fallback. CPU pinning is available on Linux. Configure the optional `--backup` multicast group to receive two channel copies through one shared MoldUDP64/ITCH sequence pipeline. Duplicate and overlapping sequence ranges are discarded; if either socket fails to open or receive, the other lane continues. A sequence gap queues later packets in a bounded reorder buffer, sends the 20-byte MoldUDP64 retransmission request, and resumes in sequence. Recovery stops after a two-second timeout or if bounded buffers fill. Nasdaq documents the request fields and partial-response behavior in its [MoldUDP64 specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/moldudp64.pdf).
+
+`GlimpseSnapshotBuilder` applies one instrument's GLIMPSE ITCH snapshot into a staging book. It publishes the book only after a valid `G` end marker and exposes the marker's sequence cutoff; `ItchPipeline::start_at()` then skips any overlapping live packets and continues from that cutoff. The online listener does not establish a GLIMPSE SoupBinTCP session or automatically load the snapshot: a caller must acquire the authorized snapshot stream and pass its ITCH message bodies to the builder. See Nasdaq's [GLIMPSE 5.0 specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQGlimpseSpecification_5.0.pdf) and [SoupBinTCP specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/soupbintcp.pdf).
+
+The OUCH 5.0 module encodes enter (`O`), replace (`U`), and cancel (`X`) requests into caller-owned buffers, and parses all 17 host response layouts in Nasdaq's October 2025 specification (`S`, `A`, `U`, `C`, `D`, `E`, `B`, `J`, `P`, `I`, `T`, `M`, `R`, `X`, `G`, `K`, `Q`). `hft_nasdaq_ntf` opens a TCP session, performs SoupBinTCP login, frames split/coalesced streams, counts sequenced reports, sends required heartbeats, and supports a single risk-limited IOC enter in an NTF session. It never automatically reconnects or resends after a connection failure because an unsequenced request may have reached the host before the socket failed. The wire formats follow Nasdaq's [OUCH 5.0](https://www.nasdaqtrader.com/content/technicalsupport/specifications/TradingProducts/OUCH5.0.pdf) and [SoupBinTCP](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/soupbintcp.pdf) specifications.
+
+Nasdaq's August 2026 self-match-prevention update added AIQ Strategy and AIQ Group ID optional tags to OUCH order messages. The codec validates and preserves these appendages as TagValue bytes; it does not interpret their business semantics. See Nasdaq's [2026 OUCH update](https://www.nasdaqtrader.com/TraderNews.aspx?id=ETU2026-4).
+
+### Nasdaq NTF client
+
+The client is NTF-scoped and has no production mode. Configure `NASDAQ_NTF_ENVIRONMENT=NTF`, `NASDAQ_NTF_HOST`, `NASDAQ_NTF_PORT`, `NASDAQ_NTF_USERNAME`, and `NASDAQ_NTF_PASSWORD` from Nasdaq's assigned test credentials and a local secret manager. Optional `NASDAQ_NTF_SESSION` and `NASDAQ_NTF_SEQUENCE` select the Soup session and next response sequence; the sequence defaults to 1. The login prints neither username nor password and wipes the client's copied password buffer after sending the login packet.
+
+Run `./build/hft_nasdaq_ntf --connect-only` to authenticate, observe reports/heartbeats briefly, and log out without sending an order. To send a test order, the explicit `--send-test-ioc` mode requires the exact symbol, side, quantity and limit price, explicit max-quantity/max-notional caps, `--confirm-ntf`, and `NASDAQ_NTF_NEXT_USER_REF`. It sends at most one IOC order per process. The process reports a completed TCP write separately from an OUCH acknowledgement and checks whether accepted shares are accounted for by execution, cancellation, or an explicit dead-order state. An unresolved, incomplete, or disconnected outcome exits without retrying and tells the operator to reconcile that UserRefNum first. Keep the assigned next UserRefNum durable and advance it according to Nasdaq's daily uniqueness rule before another process run.
+
+SoupBinTCP's username/password fields are simple authentication and are not encrypted by this protocol. Use only Nasdaq-approved NTF connectivity or VPN and verify the assigned endpoint before starting the client. The test-facility network, port, session, and credentials must come from Nasdaq; the current workspace has no NTF endpoint or credentials configured, so no Nasdaq host was contacted and no order was sent. This client is a protocol/testing adapter, not a production order manager: it does not persist order state, reconcile reconnects, submit replace/cancel over the session, or enable production order entry. Nasdaq describes available NTF connectivity and test access on its [Testing Facility page](https://www.nasdaqtrader.com/Trader.aspx?id=TestingFacility).
+
+The listener can optionally mirror one instrument's visible ITCH orders. Pass that day's stock-locate value and the instrument's integer ITCH-price-units per tick; the mirror applies add, execute, cancel, delete, and replace events without matching them. The default book price range and order pool can be raised with CLI options. Start from a complete session or a valid snapshot/replay boundary; starting mid-session without a snapshot can produce an unknown-order consistency failure.
+
+## Build
+
+Requires CMake 3.20+, a C++20 compiler, Boost 1.74+ (Beast/Asio), and OpenSSL 1.1.1+. Ubuntu CI installs `libboost-dev` and `libssl-dev`; macOS uses Homebrew Boost and OpenSSL 3.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+## Run
+
+```sh
+./build/hft demo
+./build/hft bench 1000000 5
+./build/hft bench 1000000 5 2 # optional Linux CPU pinning
+./build/hft bench-pipeline 1000000
+./build/hft bench-pipeline 1000000 2 3 # producer and matcher CPUs on Linux
+./build/hft bench-feed 100000
+./build/hft live BTC-USD 60 # live public feed for 60 seconds
+./build/hft live BTC-USD # run until Ctrl-C
+./build/hft listen 239.1.2.3 19000 [--interface 192.0.2.20] \
+  [--backup 239.1.2.4 --backup-interface 192.0.2.20] \
+  [--recovery 192.0.2.30:18000] [--instrument 17 --price-units-per-tick 100] \
+  [--max-price-ticks 1000000 --max-orders 65536] [--feed-cpu 2] [--consumer-cpu 3]
+```
+
+`demo` shows a resting ask, a marketable buy, and the resulting top of book over the SPSC command ring. `bench [pairs] [repetitions] [cpu]` warms the book, then measures add/cancel operations and ask-plus-marketable-buy match pairs. It reports per-round command throughput, p50/p99/p99.9 latency, sample counts, and maxima. On x86-64, latency is measured with serialized `RDTSCP` and converted to nanoseconds using a short counter-frequency calibration; on other architectures the clock uses monotonic nanoseconds. The optional CPU argument requests affinity on Linux and reports when the operating system does not support it. The histogram is a fixed-memory log-linear approximation, not a claim of compatibility with the HDR Histogram library. Timing includes clock-read overhead. Results depend on CPU model, compiler flags, frequency policy, core placement, and operating-system load; collect them on the target Linux host before making performance claims.
+
+`bench-pipeline [pairs] [producer-cpu matcher-cpu]` warms a producer thread, SPSC command ring, and single matching thread, then measures add/cancel throughput and enqueue-to-dequeue latency. It requires both CPU arguments if pinning is requested. Handoff percentiles include time waiting behind queued commands and operating-system scheduling, so they are not the isolated cost of a ring push/pop. The producer retry count helps identify a saturated queue. The direct `bench` mode remains useful for measuring book operations independently of that queueing delay.
+
+`bench-feed [packets]` measures synthetic MoldUDP64 framing, ITCH Add/Delete decoding, sequencing, atomic batch publication to a bounded SPSC ring, and application into a one-instrument mirror. It reports packet and normalized-event throughput plus per-packet consume latency. It is a single-thread local microbenchmark with generated datagrams; it excludes socket receive, multicast, kernel scheduling, and NIC latency.
+
+The in-repository CI workflow builds and runs tests on Linux and macOS. Its Linux job compiles the `recvmmsg` receiver path; the macOS build covers the POSIX `poll`/`recv` fallback. A separate Linux job runs AddressSanitizer and UndefinedBehaviorSanitizer. For local verification, run the one-command script:
+
+```sh
+./scripts/verify.sh
+```
+
+It builds and runs the Release and ASan/UBSan suites. Set `HFT_BUILD_JOBS` to control build parallelism. The equivalent manual commands are:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
+  -DHFT_ENABLE_SANITIZERS=ON -DBUILD_TESTING=ON
+cmake --build build-asan --parallel
+ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+  ctest --test-dir build-asan --output-on-failure
+```
+
+The deterministic test executable includes randomized order-book lifecycle checks against a simple reference model, feed and decoder boundary cases, all 23 ITCH layouts through MoldUDP64, all 17 documented OUCH host response layouts, an instrumented no-allocation check, wide price ticks, atomic SPSC batches, and concurrent SPSC ordering. All benchmark modes are local microbenchmarks: they do not measure NIC-to-book latency, kernel bypass, exchange round-trip time, or a production deployment.
+
+### Recorded local microbenchmark
+
+Three fresh runs of `./build/hft bench 1000000 5` were collected on this Apple M2 host in a Release build on 2026-12-04. Each invocation measured 20 million commands across five rounds. Median-round throughput across the invocations was 28.36, 25.02, and 26.53 million commands/s (26.53 million/s median). Add/cancel p50 was 41 ns; p99 ranged from 42 to 83 ns and p99.9 from 83 to 166 ns. Match-pair p50 was 41 ns; p99 ranged from 42 to 84 ns and p99.9 from 125 to 250 ns. Max samples ranged from 127 to 676 μs, showing desktop scheduling outliers. Three `./build/hft bench-feed 100000` runs processed 4 million normalized events each at 34.54–35.98 million events/s (35.77 million/s median) with 1,200-byte, 40-message synthetic packets. Per-packet consume p50 was 666–708 ns, p99 958 ns, and p99.9 1.08–1.25 μs. The complete synthetic feed benchmark also drains the ring and applies events into a mirror; packet-consume latency excludes that consumer work.
+
+Three unpinned `./build/hft bench-pipeline 1000000` runs measured 14.46–16.31 million commands/s (15.74 million/s median). Queue handoff p50 was 247–248 μs, while p99 ranged from 426 μs to 1.02 ms and p99.9 from 582 μs to 3.36 ms. This metric includes queue backlog and desktop thread scheduling; it is not a ring-operation latency figure. All measurements include clock and histogram overhead where applicable, and none represent Linux server, NIC, exchange-path, or production performance. Collect pinned runs on the target Linux host before making performance claims.
+
+The listener expects a live IPv4 multicast feed carrying MoldUDP64 packets with ITCH 5.0 message bodies. It reports normalized-event counts by message class and stops on malformed input or unrecoverable sequence discontinuity. If the event ring is full, it holds complete datagrams in a bounded 64-packet retry buffer and retries them in sequence on incoming packets and idle polls; it stops if that buffer fills. Configure the correct recovery server for the selected channel; the feed socket is also used to send retransmission requests and receive unicast responses. Validate channel, routing, and instrument metadata before using a venue feed.
+
+`live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
+
+### Recorded public-feed session
+
+`./build/hft live BTC-USD 30` completed against the public feed on the same Apple M2/macOS host. One connection stayed synchronized with no reconnects. The initial snapshot contained 7,982 bid and 26,877 ask levels and took 21.5 ms to parse and apply. Over the session the client received 158 L2 update messages and applied 8,352 level update entries, plus a 100-trade snapshot and 471 live trades. Per-window L2 decode/apply latency was approximately 42.4–46.6 μs p50 and 322.6 μs p99; the trade decoder p99 was 51.5 μs. These timings include JSON parsing and local data-structure work on this host, not exchange or network latency.
+
+## Design boundaries
+
+- `Command` is an in-process fixed-size matching-engine API record. The separate OUCH NTF client is limited to a single guarded IOC enter and has no live-production mode or persistent order-state manager.
+- GLIMPSE restore and the cutoff handoff are library-level components. The CLI does not download or authenticate to Nasdaq GLIMPSE; production bootstrap still needs the venue's SoupBinTCP endpoint, session and entitlement.
+- Feed redundancy is packet-level sequence arbitration over two configured multicast lanes. It does not implement switch, NIC, network-route, or kernel bypass failover.
+- The listener supports a configurable single-instrument mirror, not a multi-symbol book.
+- The Coinbase Advanced Trade adapter is public market-by-price data over TLS/WebSocket. It is intentionally separate from the UDP/ITCH market-by-order path and does not submit orders.
+- The local matching engine uses integer ticks and supports limit orders, GTC/IOC, partial fills, cancel, and cancel-replace. It is an educational single-instrument engine, not a venue simulator or production trading system.
+- `std::chrono`/`RDTSCP` readings include measurement overhead. Treat the included benchmark as a repeatable starting point, not a proof of exchange-grade latency or throughput.
+
+## Project layout
+
+```text
+include/hft/              Core records, book, ring, metrics, feed/network interfaces
+src/order_book.cpp        Matching and order lifecycle
+src/feed/                 MoldUDP64, ITCH/GLIMPSE/SoupBinTCP, SBE header, pipeline
+src/order_entry/ouch5.cpp Nasdaq OUCH 5.0 request and host response codec
+src/feed/coinbase_l2.cpp  Coinbase L2 JSON parser and sequence-checked book
+src/net/                  POSIX multicast receiver and Beast TLS/WebSocket client
+src/net/nasdaq_ntf_client.cpp SoupBinTCP NTF login, heartbeat, report, and one-shot IOC client
+src/ntf_main.cpp          NTF-only command-line interface; never accepts production credentials by name
+src/main.cpp              Demo, direct/threaded benchmarks, live WebSocket, and multicast CLI
+```
