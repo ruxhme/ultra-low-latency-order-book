@@ -1,5 +1,4 @@
-#include "hft/feed/itch.hpp"
-#include "hft/order_book.hpp"
+#include "hft/feed/itch_replay.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,12 +8,12 @@
 #include <fstream>
 #include <iostream>
 #include <map>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -67,11 +66,12 @@ public:
         }
     }
 
-    void compare(const hft::BookSnapshot& actual, std::uint32_t scale) const {
-        if (actual.live_orders != orders_.size() ||
-            !matches(bids_, bids_.rbegin(), actual.best_bid, scale) ||
-            !matches(asks_, asks_.begin(), actual.best_ask, scale))
-            throw std::runtime_error("book snapshot differs from the reference");
+    hft::BookSnapshot snapshot() const {
+        hft::BookSnapshot book{};
+        book.live_orders = orders_.size();
+        if (!bids_.empty()) book.best_bid = level_snapshot(*bids_.rbegin());
+        if (!asks_.empty()) book.best_ask = level_snapshot(*asks_.begin());
+        return book;
     }
 
 private:
@@ -104,22 +104,19 @@ private:
         }
     }
 
-    static bool matches(const Levels& levels, auto best, const hft::LevelSnapshot& actual,
-                        std::uint32_t scale) {
-        if (levels.empty()) return !actual.present;
-        return actual.present && best->first == actual.price_ticks * scale &&
-               best->second.shares == actual.quantity && best->second.orders == actual.order_count;
+    static hft::LevelSnapshot level_snapshot(const Levels::value_type& level) {
+        return {true, level.first, level.second.shares, level.second.orders};
     }
 };
 
 void print_checkpoint(char code, std::uint64_t record, std::uint64_t timestamp,
-                      const hft::BookSnapshot& snapshot, std::uint32_t scale) {
+                      const hft::BookSnapshot& snapshot) {
     std::cout << "system_event=" << code << " record=" << record
               << " timestamp_ns=" << timestamp << " live_orders=" << snapshot.live_orders;
-    const auto print_level = [scale](std::string_view name, const hft::LevelSnapshot& level) {
+    const auto print_level = [](std::string_view name, const hft::LevelSnapshot& level) {
         std::cout << ' ' << name << '=';
         if (level.present)
-            std::cout << level.price_ticks * scale << ':' << level.quantity << ':' << level.order_count;
+            std::cout << level.price_ticks << ':' << level.quantity << ':' << level.order_count;
         else
             std::cout << "none";
     };
@@ -138,12 +135,42 @@ std::uint32_t parse_positive(const char* arg) {
     return result;
 }
 
-int verify(const char* path, std::string_view symbol, std::uint32_t scale,
-           std::uint32_t max_price, std::uint64_t& records) {
+struct ReferenceSnapshot {
+    std::uint64_t record;
+    hft::BookSnapshot book;
+};
+
+struct Comparison {
+    std::span<const ReferenceSnapshot> expected;
+    std::uint32_t price_scale;
+    std::size_t matched{};
+};
+
+bool compare_snapshot(void* context, std::uint64_t record, std::span<const std::byte>,
+                      const hft::BookSnapshot& actual) noexcept {
+    auto& comparison = *static_cast<Comparison*>(context);
+    if (comparison.matched == comparison.expected.size()) return false;
+    const auto& expected = comparison.expected[comparison.matched];
+    const auto level_matches = [&](const hft::LevelSnapshot& ref,
+                                   const hft::LevelSnapshot& actual_level) {
+        return ref.present == actual_level.present &&
+            (!ref.present || (ref.price_ticks == actual_level.price_ticks * comparison.price_scale &&
+                              ref.quantity == actual_level.quantity && ref.order_count == actual_level.order_count));
+    };
+    if (expected.record != record || expected.book.live_orders != actual.live_orders ||
+        !level_matches(expected.book.best_bid, actual.best_bid) ||
+        !level_matches(expected.book.best_ask, actual.best_ask))
+        return false;
+    ++comparison.matched;
+    return true;
+}
+
+int verify(const char* path, const hft::feed::ItchReplayConfig& config,
+           std::uint64_t& records) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open input");
-    std::optional<hft::OrderBook> book;
     ReferenceBook reference;
+    std::vector<ReferenceSnapshot> expected;
     std::uint32_t stock_locate = 0;
     std::uint64_t checked = 0;
     std::size_t peak = 0;
@@ -180,39 +207,47 @@ int verify(const char* path, std::string_view symbol, std::uint32_t scale,
             if (!std::string_view("OSQMEC").starts_with(system_events) ||
                 (code == 'O' && records != 1))
                 throw std::runtime_error("unexpected System Event sequence");
-            if (book) {
-                const auto snapshot = book->snapshot();
-                reference.compare(snapshot, scale);
-                print_checkpoint(code, records, integer(message, 5, 6), snapshot, scale);
-            }
+            const auto snapshot = reference.snapshot();
+            expected.push_back({records, snapshot});
+            print_checkpoint(code, records, integer(message, 5, 6), snapshot);
         }
         if (type == 'R' && message.size() == 39) {
             auto stock = std::string_view(reinterpret_cast<const char*>(message.data() + 11), 8);
             const auto last = stock.find_last_not_of(' ');
-            if (last != std::string_view::npos && stock.substr(0, last + 1) == symbol) {
-                if (book || locate == 0) throw std::runtime_error("invalid symbol directory");
+            if (last != std::string_view::npos && stock.substr(0, last + 1) == config.symbol) {
+                if (stock_locate != 0 || locate == 0) throw std::runtime_error("invalid symbol directory");
                 stock_locate = locate;
-                book.emplace(hft::OrderBookConfig{1, max_price, 65'536, locate, scale});
             }
         }
         const auto order_type = order_types.find(type);
-        if (!book || locate != stock_locate || order_type == std::string_view::npos) continue;
-        const auto decoded = hft::feed::itch::decode(std::as_bytes(message));
-        if (decoded.status != hft::feed::itch::DecodeStatus::Decoded ||
-            !book->apply_market_event(decoded.event))
-            throw std::runtime_error("project decoder or book rejected the update");
+        if (stock_locate == 0 || locate != stock_locate || order_type == std::string_view::npos) continue;
         reference.apply(message);
-        const auto snapshot = book->snapshot();
-        reference.compare(snapshot, scale);
+        const auto snapshot = reference.snapshot();
+        expected.push_back({records, snapshot});
         peak = std::max(peak, snapshot.live_orders);
         ++checked;
         ++order_counts[order_type];
     }
     if (system_events != "OSQMEC" || checked == 0)
         throw std::runtime_error("missing complete session or symbol book updates");
+    input.clear();
+    input.seekg(0);
+    if (!input) throw std::runtime_error("cannot rewind input for replay");
+    Comparison comparison{expected, config.compact_prices ? 1U : config.price_units_per_tick};
+    const auto replay = hft::feed::replay_itch_binary_file(input, config, {&comparison, compare_snapshot});
+    if (replay.status != hft::feed::ItchReplayStatus::Complete) {
+        records = replay.failure_message;
+        if (replay.status == hft::feed::ItchReplayStatus::ObserverRejected)
+            throw std::runtime_error("replay record or snapshot differs from the independent reference");
+        throw std::runtime_error("production replay failed with status " +
+                                 std::to_string(static_cast<int>(replay.status)));
+    }
+    if (replay.messages != records || replay.stock_locate != stock_locate ||
+        comparison.matched != expected.size())
+        throw std::runtime_error("production replay did not match the complete reference");
     std::cout << "verified records=" << records << " system_events=" << system_events
               << " zero_length_footer=" << (zero_length_footer ? "yes" : "no")
-              << " symbol=" << symbol << " stock_locate=" << stock_locate
+              << " symbol=" << config.symbol << " stock_locate=" << stock_locate
               << " comparisons=" << checked << " peak_live_orders=" << peak;
     for (std::size_t i = 0; i < order_types.size(); ++i)
         std::cout << ' ' << order_types[i] << '=' << order_counts[i];
@@ -223,13 +258,22 @@ int verify(const char* path, std::string_view symbol, std::uint32_t scale,
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::cerr << "usage: verify_itch_session FILE SYMBOL PRICE_UNITS_PER_TICK MAX_PRICE_TICKS\n";
+    const bool compact = argc == 4 && std::string_view(argv[3]) == "--compact-prices";
+    if (argc != 5 && !compact) {
+        std::cerr << "usage: verify_itch_session FILE SYMBOL "
+                     "[--compact-prices | PRICE_UNITS_PER_TICK MAX_PRICE_TICKS]\n";
         return 2;
     }
     std::uint64_t records = 0;
     try {
-        return verify(argv[1], argv[2], parse_positive(argv[3]), parse_positive(argv[4]), records);
+        hft::feed::ItchReplayConfig config{};
+        config.symbol = argv[2];
+        config.compact_prices = compact;
+        if (!compact) {
+            config.price_units_per_tick = parse_positive(argv[3]);
+            config.maximum_price_ticks = parse_positive(argv[4]);
+        }
+        return verify(argv[1], config, records);
     } catch (const std::exception& error) {
         std::cerr << "verification failed at record " << records << ": " << error.what() << '\n';
         return 1;

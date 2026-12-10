@@ -1,0 +1,43 @@
+name: Full AAPL ITCH session replay
+on:
+  push:
+    branches: [codex/aapl-session-validation]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record benchmark environment
+        run: |
+          lscpu
+          c++ --version
+          cat /etc/os-release
+          df -h .
+      - name: Build Release and independent verifier
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libboost-dev libssl-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build build --parallel 3
+          ctest --test-dir build --output-on-failure
+          c++ -std=c++20 -O3 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -I include tests/verify_itch_session.cpp build/libhft_core.a -o build/verify_itch_session
+      - name: Fetch and verify the public Nasdaq main-market archive
+        run: |
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1500 --silent --show-error --continue-at - --output session.gz --write-out '%{size_download} bytes in %{time_total}s\n' 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz'
+          test "$(wc -c < session.gz)" -eq 3662140094
+          echo 'c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a  session.gz' | sha256sum -c
+          gzip -dc session.gz > session.itch
+          test "$(wc -c < session.itch)" -eq 8661679413
+      - name: Compare AAPL against the independent reference
+        run: ./build/verify_itch_session session.itch AAPL --compact-prices
+      - name: Measure the full replay
+        run: |
+          for round in 1 2 3; do
+            echo "Scan round $round"
+            /usr/bin/time -f 'elapsed=%es peak_rss=%MKiB' ./build/hft replay-itch session.itch
+            echo "AAPL round $round"
+            /usr/bin/time -f 'elapsed=%es peak_rss=%MKiB' ./build/hft replay-itch session.itch --symbol AAPL --compact-prices
+          done
