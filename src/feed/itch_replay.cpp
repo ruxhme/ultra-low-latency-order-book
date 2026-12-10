@@ -2,7 +2,6 @@
 
 #include "hft/feed/itch.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -15,6 +14,9 @@ struct ReplayContext {
     const ItchReplayConfig* config{};
     ItchReplayResult result{};
     std::optional<OrderBook> book{};
+    bool starts_with_itch_open{};
+    bool ends_with_itch_close{};
+    bool data_after_itch_close{};
 };
 
 char uppercase_ascii(char value) noexcept {
@@ -42,6 +44,8 @@ bool stock_directory_matches(std::span<const std::byte> message,
 bool replay_message(void* opaque, std::span<const std::byte> message) noexcept {
     auto& context = *static_cast<ReplayContext*>(opaque);
     const auto message_number = ++context.result.messages;
+    if (context.ends_with_itch_close) context.data_after_itch_close = true;
+    context.ends_with_itch_close = false;
     const auto decoded = itch::decode(message);
     if (decoded.status == itch::DecodeStatus::Malformed) {
         context.result.status = ItchReplayStatus::MalformedMessage;
@@ -53,6 +57,12 @@ bool replay_message(void* opaque, std::span<const std::byte> message) noexcept {
         return true;
     }
     ++context.result.decoded_messages;
+
+    if (decoded.event.message_type == 'S' && decoded.event.instrument_id == 0) {
+        const auto system_code = message[11];
+        context.starts_with_itch_open |= message_number == 1 && system_code == std::byte{'O'};
+        context.ends_with_itch_close = system_code == std::byte{'C'};
+    }
 
     if (!context.config->symbol.empty() &&
         stock_directory_matches(message, context.config->symbol)) {
@@ -116,7 +126,12 @@ ItchReplayResult replay_itch_binary_file(std::istream& input,
         context.result.status == ItchReplayStatus::BookConstructionFailed ||
         context.result.status == ItchReplayStatus::BookInconsistent)
         return context.result;
-    if (binary.status != BinaryFileStatus::EndOfSession) {
+    // Nasdaq's archived ITCH captures may end directly after End of Messages.
+    // Accept clean EOF in that case only when the stream starts and ends with
+    // the ITCH session markers. Keep the generic BinaryFILE reader strict.
+    const bool complete_itch_archive = binary.status == BinaryFileStatus::MissingEndOfSession &&
+        context.starts_with_itch_open && context.ends_with_itch_close && !context.data_after_itch_close;
+    if (binary.status != BinaryFileStatus::EndOfSession && !complete_itch_archive) {
         context.result.status = ItchReplayStatus::BinaryFileError;
         return context.result;
     }
