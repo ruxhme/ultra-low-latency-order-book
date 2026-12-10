@@ -23,6 +23,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
           cmake --build build --parallel 3
           c++ -std=c++20 -O3 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -I include tests/verify_itch_session.cpp build/libhft_core.a -o build/verify_itch_session
+          c++ -std=c++20 -O3 tests/inspect_itch_prices.cpp -o build/inspect_itch_prices
       - name: Download Nasdaq's July 30, 2019 main-market archive
         run: |
           curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 2280 --speed-limit 100000 --speed-time 60 --silent --show-error --continue-at - --output session.gz --write-out '%{size_download} bytes in %{time_total}s\n' 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz'
@@ -31,13 +32,18 @@ jobs:
           gzip -dc session.gz > session.itch
           wc -c session.itch
           tail -c 24 session.itch | od -An -tx1
-      - name: Verify visible book against an independent reference
-        run: ./build/verify_itch_session session.itch AAPL 100 20000000
-      - name: Measure plain-file replay
-        if: ${{ !cancelled() && hashFiles('session.itch') != '' }}
+      - name: Find an exact price scale and verify the visible book
         run: |
-          ./build/hft replay-itch session.itch
+          ./build/inspect_itch_prices session.itch > selection.txt
+          cat selection.txt
+          read -r symbol scale max_ticks < selection.txt
+          ./build/verify_itch_session session.itch "$symbol" "$scale" "$max_ticks"
+      - name: Measure plain-file replay
+        run: |
+          read -r symbol scale max_ticks < selection.txt
           for round in 1 2 3; do
-            echo "Round $round"
-            /usr/bin/time -f 'elapsed=%es peak_rss=%MKiB' ./build/hft replay-itch session.itch --symbol AAPL --price-units-per-tick 100 --max-price-ticks 20000000
+            echo "Scan round $round"
+            /usr/bin/time -f 'elapsed=%es peak_rss=%MKiB' ./build/hft replay-itch session.itch
+            echo "Book round $round"
+            /usr/bin/time -f 'elapsed=%es peak_rss=%MKiB' ./build/hft replay-itch session.itch --symbol "$symbol" --price-units-per-tick "$scale" --max-price-ticks "$max_ticks"
           done

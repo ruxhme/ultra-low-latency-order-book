@@ -42,7 +42,8 @@ struct ItchReplayResult {
     BookSnapshot book{};
 };
 
-// Replays one complete Nasdaq BinaryFILE stream. If a symbol is specified,
+// Replays a BinaryFILE stream or a Nasdaq ITCH archive delimited by the
+// Start and End of Messages system events. If a symbol is specified,
 // its stock locate is discovered from the ITCH Stock Directory and the
 // normalized order events are checked against a single-instrument mirror.
 // File record ordinals are local replay IDs; BinaryFILE does not carry the

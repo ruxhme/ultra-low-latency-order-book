@@ -972,6 +972,8 @@ int run_itch_replay(std::string_view path, std::string_view symbol,
               << " decoded=" << result.decoded_messages
               << " unknown_types=" << result.unknown_type_messages
               << " bytes=" << result.bytes_read
+              << " end=" << (result.binary_file_status == hft::feed::BinaryFileStatus::EndOfSession
+                                 ? "zero-length-footer" : "itch-end-of-messages")
               << " elapsed_s=" << elapsed
               << " messages_per_s=" << messages_per_second;
     if (result.has_book) {

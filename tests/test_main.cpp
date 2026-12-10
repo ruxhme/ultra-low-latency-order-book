@@ -370,6 +370,36 @@ void test_nasdaq_itch_binaryfile_replay() {
     const hft::feed::ItchReplayConfig bad_config{"TEST", 0, 2'000, 32};
     CHECK(hft::feed::replay_itch_binary_file(bad_config_input, bad_config).status ==
           hft::feed::ItchReplayStatus::InvalidConfiguration);
+
+    // Nasdaq's public archives can omit the BinaryFILE footer.
+    std::array<std::byte, 12> system{};
+    system[0] = std::byte{'S'};
+    system[11] = std::byte{'O'};
+    std::string archive;
+    append_binary_file_record(archive, system);
+    append_binary_file_record(archive, directory);
+    append_binary_file_record(archive, add);
+    append_binary_file_record(archive, remove);
+    const auto before_close = archive.size();
+    system[11] = std::byte{'C'};
+    append_binary_file_record(archive, system);
+    std::istringstream archive_input(archive);
+    const auto archive_result = hft::feed::replay_itch_binary_file(archive_input, book_config);
+    CHECK(archive_result.status == hft::feed::ItchReplayStatus::Complete);
+    CHECK(archive_result.binary_file_status == hft::feed::BinaryFileStatus::MissingEndOfSession);
+    CHECK(archive_result.messages == 5 && archive_result.book.live_orders == 0);
+
+    for (const auto& incomplete : {archive.substr(0, before_close),
+                                  archive.substr(system.size() + 2),
+                                  archive.substr(0, archive.size() - 1)}) {
+        std::istringstream incomplete_input(incomplete);
+        CHECK(hft::feed::replay_itch_binary_file(incomplete_input).status ==
+              hft::feed::ItchReplayStatus::BinaryFileError);
+    }
+    append_binary_file_record(archive, directory);
+    std::istringstream data_after_close(archive);
+    CHECK(hft::feed::replay_itch_binary_file(data_after_close).status ==
+          hft::feed::ItchReplayStatus::BinaryFileError);
 }
 
 void test_price_bitmap_boundaries() {
