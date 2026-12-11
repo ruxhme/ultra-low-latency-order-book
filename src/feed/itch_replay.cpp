@@ -62,7 +62,8 @@ struct PriceScan {
 
 bool collect_price(void* opaque, std::span<const std::byte> message) noexcept {
     auto& scan = *static_cast<PriceScan*>(opaque);
-    if (stock_directory_matches(message, scan.symbol)) {
+    const auto type = message.front();
+    if (type == std::byte{'R'} && stock_directory_matches(message, scan.symbol)) {
         const auto locate = stock_locate(message);
         if (locate == 0 || (scan.locate != 0 && scan.locate != locate)) {
             scan.failure = ItchReplayStatus::MalformedMessage;
@@ -71,7 +72,6 @@ bool collect_price(void* opaque, std::span<const std::byte> message) noexcept {
         scan.locate = locate;
         return true;
     }
-    const auto type = message.front();
     if ((type != std::byte{'A'} && type != std::byte{'F'} && type != std::byte{'U'}) ||
         scan.locate == 0 || message.size() < 3U || stock_locate(message) != scan.locate)
         return true;
@@ -116,26 +116,26 @@ bool replay_message(void* opaque, std::span<const std::byte> message) noexcept {
     const auto message_number = ++context.result.messages;
     if (context.ends_with_itch_close) context.data_after_itch_close = true;
     context.ends_with_itch_close = false;
-    const auto decoded = itch::decode(message);
-    if (decoded.status == itch::DecodeStatus::Malformed) {
+    const auto inspected = itch::inspect(message);
+    if (inspected.status == itch::DecodeStatus::Malformed) {
         context.result.status = ItchReplayStatus::MalformedMessage;
         context.result.failure_message = message_number;
         return false;
     }
-    if (decoded.status == itch::DecodeStatus::Ignored) {
+    if (inspected.status == itch::DecodeStatus::Ignored) {
         ++context.result.unknown_type_messages;
         return true;
     }
     ++context.result.decoded_messages;
 
-    const bool system_event = decoded.event.message_type == 'S' && decoded.event.instrument_id == 0;
+    const bool system_event = inspected.message_type == 'S' && inspected.instrument_id == 0;
     if (system_event) {
         const auto system_code = message[11];
         context.starts_with_itch_open |= message_number == 1 && system_code == std::byte{'O'};
         context.ends_with_itch_close = system_code == std::byte{'C'};
     }
 
-    if (!context.config->symbol.empty() &&
+    if (inspected.message_type == 'R' && !context.config->symbol.empty() &&
         stock_directory_matches(message, context.config->symbol)) {
         const auto locate = stock_locate(message);
         if (locate == 0 || (context.book.has_value() &&
@@ -162,10 +162,10 @@ bool replay_message(void* opaque, std::span<const std::byte> message) noexcept {
     }
 
     bool book_mutation = false;
-    if (context.book.has_value() && decoded.event.instrument_id == context.result.stock_locate &&
-        decoded.event.kind != MarketEventKind::Administrative) {
+    if (context.book.has_value() && inspected.instrument_id == context.result.stock_locate &&
+        inspected.kind != MarketEventKind::Administrative) {
         ++context.result.instrument_events;
-        auto event = decoded.event;
+        auto event = itch::decode(message).event;
         event.sequence = message_number;
         const bool needs_price = context.config->compact_prices &&
             (event.kind == MarketEventKind::Add || event.kind == MarketEventKind::Replace);
@@ -210,7 +210,7 @@ ItchReplayResult replay_itch_binary_file(std::istream& input,
         if (beginning == std::istream::pos_type(-1))
             return {ItchReplayStatus::PriceIndexNeedsSeekableInput};
         PriceScan scan{config.symbol, {}, 0, ItchReplayStatus::Complete};
-        const auto indexed = read_binary_file(input, collect_price, &scan);
+        const auto indexed = read_binary_file_buffered(input, collect_price, &scan);
         if (scan.failure != ItchReplayStatus::Complete ||
             (indexed.status != BinaryFileStatus::EndOfSession &&
              indexed.status != BinaryFileStatus::MissingEndOfSession)) {
@@ -241,7 +241,8 @@ ItchReplayResult replay_itch_binary_file(std::istream& input,
             std::chrono::steady_clock::now() - started).count();
     }
 
-    const auto binary = read_binary_file(input, replay_message, &context);
+    const auto read_records = config.compact_prices ? read_binary_file_buffered : read_binary_file;
+    const auto binary = read_records(input, replay_message, &context);
     context.result.binary_file_status = binary.status;
     context.result.messages = binary.messages;
     context.result.bytes_read = binary.bytes_read;

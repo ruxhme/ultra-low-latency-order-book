@@ -252,8 +252,8 @@ bool collect_market_events(void* context,
 }
 
 struct BinaryFileLog {
-    std::array<std::size_t, 4> lengths{};
-    std::array<std::uint8_t, 4> message_types{};
+    std::array<std::size_t, 8> lengths{};
+    std::array<std::uint8_t, 8> message_types{};
     std::size_t count{};
     bool accept{true};
 };
@@ -268,7 +268,7 @@ bool collect_binary_file_message(void* context,
     return true;
 }
 
-void test_nasdaq_binary_file_reader() {
+void check_nasdaq_binary_file_reader(decltype(&hft::feed::read_binary_file) reader) {
     std::string complete;
     const auto add = make_add(100, 17, 'B', 5, 101'000);
     const auto remove = make_delete(17, 100);
@@ -279,7 +279,7 @@ void test_nasdaq_binary_file_reader() {
 
     std::istringstream input(complete, std::ios::in | std::ios::binary);
     BinaryFileLog log{};
-    auto result = hft::feed::read_binary_file(input, collect_binary_file_message, &log);
+    auto result = reader(input, collect_binary_file_message, &log);
     CHECK(result.status == hft::feed::BinaryFileStatus::EndOfSession);
     CHECK(result.messages == 2);
     CHECK(result.bytes_read == complete.size());
@@ -291,35 +291,58 @@ void test_nasdaq_binary_file_reader() {
     append_binary_file_record(missing_end, add);
     std::istringstream incomplete(missing_end, std::ios::in | std::ios::binary);
     log = {};
-    result = hft::feed::read_binary_file(incomplete, collect_binary_file_message, &log);
+    result = reader(incomplete, collect_binary_file_message, &log);
     CHECK(result.status == hft::feed::BinaryFileStatus::MissingEndOfSession);
     CHECK(result.messages == 1 && log.count == 1);
 
     std::istringstream partial_length(std::string("\x00", 1),
                                       std::ios::in | std::ios::binary);
-    result = hft::feed::read_binary_file(partial_length, collect_binary_file_message, &log);
+    result = reader(partial_length, collect_binary_file_message, &log);
     CHECK(result.status == hft::feed::BinaryFileStatus::TruncatedLength);
     CHECK(result.bytes_read == 1);
 
     std::istringstream partial_payload(std::string("\x00\x03x", 3),
                                        std::ios::in | std::ios::binary);
-    result = hft::feed::read_binary_file(partial_payload, collect_binary_file_message, &log);
+    result = reader(partial_payload, collect_binary_file_message, &log);
     CHECK(result.status == hft::feed::BinaryFileStatus::TruncatedPayload);
     CHECK(result.bytes_read == 3);
 
     std::istringstream trailing_data(std::string("\x00\x00x", 3),
                                      std::ios::in | std::ios::binary);
-    result = hft::feed::read_binary_file(trailing_data, collect_binary_file_message, &log);
+    result = reader(trailing_data, collect_binary_file_message, &log);
     CHECK(result.status == hft::feed::BinaryFileStatus::TrailingData);
 
     std::istringstream rejected_input(complete, std::ios::in | std::ios::binary);
     log = {};
     log.accept = false;
-    result = hft::feed::read_binary_file(rejected_input, collect_binary_file_message, &log);
+    result = reader(rejected_input, collect_binary_file_message, &log);
     CHECK(result.status == hft::feed::BinaryFileStatus::HandlerStopped);
     CHECK(result.messages == 1 && log.count == 0);
-    CHECK(hft::feed::read_binary_file(rejected_input, nullptr, nullptr).status ==
+    CHECK(result.bytes_read == add.size() + 2);
+    CHECK(reader(rejected_input, nullptr, nullptr).status ==
           hft::feed::BinaryFileStatus::InvalidHandler);
+}
+
+void test_nasdaq_binary_file_reader() {
+    check_nasdaq_binary_file_reader(hft::feed::read_binary_file);
+    check_nasdaq_binary_file_reader(hft::feed::read_binary_file_buffered);
+
+    // Place one byte of the next length prefix at the end of the first block.
+    std::string capture;
+    const std::vector<std::byte> large(65'535, std::byte{'Z'});
+    for (int record = 0; record < 3; ++record)
+        append_binary_file_record(capture, std::span(large).first(65'534));
+    append_binary_file_record(capture, std::span(large).first(65'533));
+    append_binary_file_record(capture, large);
+    append_binary_file_record(capture, {});
+
+    BinaryFileLog log{};
+    std::istringstream input(capture);
+    const auto result = hft::feed::read_binary_file_buffered(input, collect_binary_file_message, &log);
+    CHECK(result.status == hft::feed::BinaryFileStatus::EndOfSession);
+    CHECK(result.messages == 5 && result.bytes_read == capture.size());
+    CHECK(log.count == 5 && log.lengths[3] == 65'533 && log.lengths[4] == large.size());
+    CHECK(log.message_types[4] == 'Z');
 }
 
 std::vector<std::byte> make_stock_directory(std::uint16_t locate,
@@ -449,6 +472,14 @@ void test_nasdaq_itch_compact_prices() {
     std::istringstream truncated(capture.substr(0, capture.size() - 3));
     CHECK(hft::feed::replay_itch_binary_file(truncated, config).binary_file_status ==
           hft::feed::BinaryFileStatus::TruncatedPayload);
+
+    // Filtering by stock locate must still validate messages for other symbols.
+    capture.resize(capture.size() - 2);
+    append_binary_file_record(capture, make_add(11, 15, 'B', 0, 333));
+    append_binary_file_record(capture, {});
+    std::istringstream malformed_other_symbol(capture);
+    const auto malformed = hft::feed::replay_itch_binary_file(malformed_other_symbol, config);
+    CHECK(malformed.status == ItchReplayStatus::MalformedMessage && malformed.failure_message == 9);
 }
 
 void test_price_bitmap_boundaries() {

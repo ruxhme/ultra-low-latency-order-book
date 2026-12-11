@@ -33,4 +33,11 @@ using BinaryFileMessageHandler = bool (*)(void* context,
                                                 BinaryFileMessageHandler handler,
                                                 void* context) noexcept;
 
+// Reads ahead in blocks and passes payloads directly from the block buffer.
+// Use for file replay. On an early stop bytes_read is the logical record
+// position, and the input stream may have advanced beyond that position.
+[[nodiscard]] BinaryFileResult read_binary_file_buffered(std::istream& input,
+                                                         BinaryFileMessageHandler handler,
+                                                         void* context) noexcept;
+
 } // namespace hft::feed
