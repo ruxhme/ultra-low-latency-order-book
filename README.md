@@ -137,7 +137,7 @@ The listener expects a live IPv4 multicast feed carrying MoldUDP64 packets with 
 
 ### Offline Nasdaq ITCH BinaryFILE replay
 
-`replay-itch` validates each two-byte big-endian record length and passes its payload through the same ITCH decoder used by the live feed. A BinaryFILE stream can finish with a zero-length footer. Nasdaq's public July 2019 archive finishes at clean EOF after the ITCH End of Messages event. Replay accepts that ending when the first record is Start of Messages and the last record is End of Messages. It rejects incomplete record lengths and payloads in either format. Pass an uncompressed file or stream the payload from gzip:
+`replay-itch` validates each two-byte big-endian record length and applies the same ITCH wire checks as the live decoder. It builds full events only for the selected book. A BinaryFILE stream can finish with a zero-length footer. Nasdaq's public July 2019 archive finishes at clean EOF after the ITCH End of Messages event. Replay accepts that ending when the first record is Start of Messages and the last record is End of Messages. It rejects incomplete record lengths and payloads in either format. Pass an uncompressed file or stream the payload from gzip:
 
 ```sh
 gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch -
@@ -145,7 +145,7 @@ gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch -
 
 Without `--symbol`, replay validates and decodes the file and counts unrecognized message types. With a symbol, it resolves the day's stock locate from the ITCH Stock Directory and applies that instrument's order events to a bounded book. Choose `--price-units-per-tick` so every displayed price in the capture is an exact multiple of that unit. Set `--max-price-ticks` high enough for the session's highest price at that scale. The file's record ordinal is a local replay identifier. Live MoldUDP64 sequence numbers are part of the packet transport. This offline path exercises archive framing, ITCH decoding, and book updates. See Nasdaq's [public ITCH archives](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/), [BinaryFILE specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/binaryfile.pdf), and [ITCH 5.0 specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification.pdf).
 
-Use `--compact-prices` for a symbol whose order prices span a wide range. The first pass collects the distinct prices from its Add and Replace messages and assigns each one a consecutive slot in price order. The second pass uses those slots in the existing book and reports prices in the original ITCH Price(4) units, where one unit is $0.0001. Memory for price levels scales with the number of distinct prices. This mode requires a seekable, uncompressed file and sets the price scale and range automatically. The explicit price scale mode also works with stdin.
+Use `--compact-prices` for a symbol whose order prices span a wide range. The first pass collects the distinct prices from its Add and Replace messages and assigns each one a consecutive slot in price order. The second pass uses those slots in the existing book and reports prices in the original ITCH Price(4) units, where one unit is $0.0001. Both passes read 256 KiB blocks and use payloads directly from the block buffer. Memory for price levels scales with the number of distinct prices. This mode requires a seekable, uncompressed file and sets the price scale and range automatically. The explicit price scale mode also works with stdin.
 
 #### Full session replay on Linux
 
@@ -204,6 +204,17 @@ Use the same uncompressed file and verifier build from the commands above.
 ./build/verify_itch_session build/session.itch AAPL --compact-prices
 ./build/hft replay-itch build/session.itch --symbol AAPL --compact-prices
 ```
+
+#### AAPL replay performance after buffering
+
+The optimized replay completed the same July 30, 2019 capture in a median **8.08 s**, down from the original **23.51 s** result. A separate comparison rebuilt the original commit `e525aee` and the optimized version with GCC 13.3.0 in Release mode. It ran each version three times in alternating order on the same GitHub-hosted Intel Xeon 6975P-C VM running Ubuntu 24.04.5. On that runner, total time fell by **65.5%**, a **2.90× speedup**. [Comparison workflow and logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/48838716743)
+
+| Full AAPL replay | Median elapsed (range) | Median price index time | Median million records/s | Peak RSS across runs |
+| --- | ---: | ---: | ---: | ---: |
+| Original code, same runner | 23.42 s (23.39–23.48) | 8.26 s | 12.05 | 10.7 MiB |
+| Buffered reads and selective event decoding | 8.08 s (8.05–8.09) | 2.82 s | 34.94 | 10.9 MiB |
+
+The timings include both file passes, price indexing, validation, and book updates. Download, decompression, and reference verification ran before the benchmark. The reference matched all **1,299,187 AAPL book updates** again with zero mismatches. Each timed replay processed **282,229,684 records**, indexed all **5,597 prices**, and reached End of Messages with an empty book.
 
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
 
