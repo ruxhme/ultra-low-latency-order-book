@@ -402,6 +402,55 @@ void test_nasdaq_itch_binaryfile_replay() {
           hft::feed::ItchReplayStatus::BinaryFileError);
 }
 
+void test_nasdaq_itch_compact_prices() {
+    using hft::feed::ItchReplayStatus;
+    constexpr std::uint32_t highest = 1'999'999'900U;
+    std::string capture;
+    append_binary_file_record(capture, make_stock_directory(14, "AAPL"));
+    append_binary_file_record(capture, make_stock_directory(15, "OTHER"));
+    append_binary_file_record(capture, make_add(10, 15, 'B', 1, 333));
+    append_binary_file_record(capture, make_add(1, 14, 'B', 20, 1));
+    append_binary_file_record(capture, make_add(2, 14, 'S', 30, highest, 'F'));
+    append_binary_file_record(capture, make_add(3, 14, 'S', 9, highest));
+    append_binary_file_record(capture, make_replace(14, 2, 4, 4, 10'111));
+    append_binary_file_record(capture, make_execution('E', 14, 1, 3, 5));
+    append_binary_file_record(capture, {});
+
+    std::istringstream input(capture);
+    const hft::feed::ItchReplayConfig config{"aapl", 0, 1, 32, true};
+    const auto result = hft::feed::replay_itch_binary_file(input, config);
+    CHECK(result.status == ItchReplayStatus::Complete);
+    CHECK(result.stock_locate == 14 && result.messages == 8 && result.book_events == 5);
+    CHECK(result.indexed_prices == 3);
+    CHECK(result.lowest_price_units == 1 && result.highest_price_units == highest);
+    CHECK(result.book.live_orders == 3);
+    CHECK(result.book.best_bid.present && result.book.best_bid.price_ticks == 1 &&
+          result.book.best_bid.quantity == 17);
+    CHECK(result.book.best_ask.present && result.book.best_ask.price_ticks == 10'111 &&
+          result.book.best_ask.quantity == 4);
+
+    struct NonSeekable final : std::stringbuf {
+        using std::stringbuf::stringbuf;
+        pos_type seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode) override {
+            return pos_type(off_type(-1));
+        }
+    };
+    NonSeekable buffer(capture);
+    std::istream non_seekable(&buffer);
+    CHECK(hft::feed::replay_itch_binary_file(non_seekable, config).status ==
+          ItchReplayStatus::PriceIndexNeedsSeekableInput);
+
+    const auto reject = [](void*, std::uint64_t, std::span<const std::byte>,
+                           const hft::BookSnapshot&) noexcept { return false; };
+    std::istringstream rejected(capture);
+    const auto stopped = hft::feed::replay_itch_binary_file(rejected, config, {nullptr, reject});
+    CHECK(stopped.status == ItchReplayStatus::ObserverRejected && stopped.failure_message == 4);
+
+    std::istringstream truncated(capture.substr(0, capture.size() - 3));
+    CHECK(hft::feed::replay_itch_binary_file(truncated, config).binary_file_status ==
+          hft::feed::BinaryFileStatus::TruncatedPayload);
+}
+
 void test_price_bitmap_boundaries() {
     hft::PriceBitmap empty(0);
     CHECK(empty.first() == hft::PriceBitmap::npos);
@@ -1727,6 +1776,7 @@ void run_test(std::string_view name, void (*test)()) {
 int main() {
     run_test("Nasdaq BinaryFILE streaming and truncation checks", test_nasdaq_binary_file_reader);
     run_test("Nasdaq ITCH BinaryFILE replay and book reconstruction", test_nasdaq_itch_binaryfile_replay);
+    run_test("Nasdaq ITCH compact replay preserves exact prices", test_nasdaq_itch_compact_prices);
     run_test("price bitmap boundaries and hierarchy", test_price_bitmap_boundaries);
     run_test("price-time priority and partial fills", test_order_book_price_time_and_partial_fills);
     run_test("cancel, replace priority, and IOC", test_order_book_cancel_replace_and_ioc);

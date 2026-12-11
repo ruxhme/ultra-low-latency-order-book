@@ -145,6 +145,8 @@ gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch -
 
 Without `--symbol`, replay validates and decodes the file and counts unrecognized message types. With a symbol, it resolves the day's stock locate from the ITCH Stock Directory and applies that instrument's order events to a bounded book. Choose `--price-units-per-tick` so every displayed price in the capture is an exact multiple of that unit. Set `--max-price-ticks` high enough for the session's highest price at that scale. The file's record ordinal is a local replay identifier. Live MoldUDP64 sequence numbers are part of the packet transport. This offline path exercises archive framing, ITCH decoding, and book updates. See Nasdaq's [public ITCH archives](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/), [BinaryFILE specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/binaryfile.pdf), and [ITCH 5.0 specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification.pdf).
 
+Use `--compact-prices` for a symbol whose order prices span a wide range. The first pass collects the distinct prices from its Add and Replace messages and assigns each one a consecutive slot in price order. The second pass uses those slots in the existing book and reports prices in the original ITCH Price(4) units, where one unit is $0.0001. Memory for price levels scales with the number of distinct prices. This mode requires a seekable, uncompressed file and sets the price scale and range automatically. The explicit price scale mode also works with stdin.
+
 #### Full session replay on Linux
 
 The July 30, 2019 Nasdaq main-market capture, [`07302019.NASDAQ_ITCH50.gz`](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz), matched Nasdaq's listed size of 3,662,140,094 bytes and passed gzip integrity checks. The observed archive SHA-256 was `c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a`. Each pass decoded **282,229,684 records** across **8,661,679,413 uncompressed bytes**, with zero unknown message types. The verifier saw all six ITCH System Events in order, from Start of Messages to End of Messages. [Full run and logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/48631530897)
@@ -157,7 +159,7 @@ The capture was scanned across all symbols and the displayed order book was rebu
 | End of Market Hours | 463 | $157.81 × 3,675 | $157.82 × 4,600 |
 | End of Messages | 0 | — | — |
 
-A price scan selected IWM because all its displayed prices fit the dense book with exact one-cent ticks and a ceiling of 18,651 ticks. AAPL had displayed prices at $0.0001 and $199,999.99 in this capture. Preserving both at their original precision would require nearly two billion ticks in the dense book, so AAPL is outside this book verification.
+A price scan selected IWM for this run because all its displayed prices fit the dense book with exact one-cent ticks and a ceiling of 18,651 ticks.
 
 Three passes per mode ran on an unpinned GitHub-hosted Linux x86-64 VM with four vCPUs, an AMD EPYC 9V45, Ubuntu 26.04.1, and GCC 15.2.0 with a CMake Release build. Each pass read the same uncompressed file after the verification pass, so OS caching could affect the results. Timings include file reads and decoding, plus book allocation and updates in book mode. Download, decompression, and reference verification ran outside the timed passes.
 
@@ -175,6 +177,32 @@ c++ -std=c++20 -O3 -I include tests/verify_itch_session.cpp build/libhft_core.a 
 ./build/verify_itch_session build/session.itch IWM 100 18651
 ./build/hft replay-itch build/session.itch
 ./build/hft replay-itch build/session.itch --symbol IWM --price-units-per-tick 100 --max-price-ticks 18651
+```
+
+#### AAPL full session with compact prices
+
+The July 30, 2019 archive contains **5,597 distinct AAPL order prices**, spanning **$0.0001 to $199,999.99**. The compact index used 5,597 price slots and preserved every price at its original precision. The archive matched the SHA-256 above, and each replay decoded all **282,229,684 records** with zero unknown types. [AAPL validation and benchmark logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/48634323931)
+
+An independent parser read the archive separately and matched the replay's record number, live order count, and best bid and ask prices, share quantities, and order counts after all **1,299,187 AAPL book updates**. There were **zero mismatches**. The book peaked at **32,854 live orders** and was empty at End of Messages. The replay also counted 16,654 AAPL trade records alongside the book updates.
+
+| Exchange event | Live AAPL orders | Best bid | Best ask |
+| --- | ---: | ---: | ---: |
+| Start of Market Hours | 1,701 | $208.72 × 6,011 | $208.83 × 700 |
+| End of Market Hours | 32,804 | $208.85 × 3,600 | $208.89 × 1,317 |
+| End of Messages | 0 | — | — |
+
+Three passes per mode ran on the same unpinned GitHub-hosted x86-64 VM with four vCPUs, an Intel Xeon 6975P-C, Ubuntu 24.04.5, and GCC 13.3.0 in a CMake Release build. Both modes read the uncompressed file after verification, with the operating system's file cache left in its normal state. AAPL timings include the two file passes and a median **8.37 s** to build the compact price index. Throughput uses one session's record count divided by total wall time. Download, decompression, and reference verification ran outside the timed passes.
+
+| Replay mode | Median elapsed (range) | Median million records/s (range) | Peak RSS across runs |
+| --- | ---: | ---: | ---: |
+| Scan and decode all records | 14.93 s (14.88–14.93) | 18.91 (18.90–18.96) | 6.1 MiB |
+| Build the price index, decode, and mirror AAPL | 23.51 s (23.50–23.55) | 12.00 (11.98–12.01) | 10.7 MiB |
+
+Use the same uncompressed file and verifier build from the commands above.
+
+```sh
+./build/verify_itch_session build/session.itch AAPL --compact-prices
+./build/hft replay-itch build/session.itch --symbol AAPL --compact-prices
 ```
 
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
