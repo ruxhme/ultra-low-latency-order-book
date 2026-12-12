@@ -955,8 +955,8 @@ int run_itch_replay(std::string_view path, const hft::feed::ItchReplayConfig& co
         case hft::feed::ItchReplayStatus::InvalidConfiguration:
             std::cerr << "invalid ITCH replay configuration\n";
             break;
-        case hft::feed::ItchReplayStatus::PriceIndexNeedsSeekableInput:
-            std::cerr << "compact price replay requires a seekable, uncompressed file\n";
+        case hft::feed::ItchReplayStatus::BookAllocationFailed:
+            std::cerr << "replay book allocation failed at record " << result.failure_message << '\n';
             break;
         case hft::feed::ItchReplayStatus::ObserverRejected:
             std::cerr << "replay observer rejected record " << result.failure_message << '\n';
@@ -985,8 +985,7 @@ int run_itch_replay(std::string_view path, const hft::feed::ItchReplayConfig& co
         if (config.compact_prices) {
             std::cout << " indexed_prices=" << result.indexed_prices
                       << " lowest_price4=" << result.lowest_price_units
-                      << " highest_price4=" << result.highest_price_units
-                      << " price_index_s=" << result.price_index_seconds;
+                      << " highest_price4=" << result.highest_price_units;
         }
         std::cout
                   << " live_orders=" << result.book.live_orders << " best_bid=";
@@ -1154,8 +1153,8 @@ int main(int argc, char** argv) {
             std::cerr << "invalid or repeated replay option: " << option << '\n';
             return 2;
         }
-        if (compact_prices && (path == "-" || have_price_scale || have_max_price)) {
-            std::cerr << "--compact-prices requires a seekable file and sets the price range and scale\n";
+        if (compact_prices && (have_price_scale || have_max_price)) {
+            std::cerr << "--compact-prices sets the price range and scale automatically\n";
             return 2;
         }
         if (have_symbol != (compact_prices || have_price_scale) ||
