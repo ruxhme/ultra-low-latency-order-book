@@ -551,6 +551,25 @@ void test_nasdaq_itch_multiple_books() {
     std::istringstream conflicting(conflict);
     const auto reused = hft::feed::replay_itch_books(conflicting, configs, books);
     CHECK(reused.status == ItchReplayStatus::MalformedMessage && reused.failure_book == 1);
+
+    std::vector<hft::feed::ItchReplayNamedBookResult> all_books;
+    std::string all_capture;
+    append_binary_file_record(all_capture, make_stock_directory(12, "OTHER"));
+    append_binary_file_record(all_capture, make_stock_directory(17, "INACTIVE"));
+    all_capture += capture;
+    std::istringstream all_input(all_capture);
+    const auto all = hft::feed::replay_itch_all_books(all_input, 1, all_books);
+    CHECK(all.status == ItchReplayStatus::Complete && all.messages == 9);
+    CHECK(all.bytes_read == all_capture.size() && all_books.size() == 4);
+    if (all_books.size() == 4) {
+        CHECK(all_books[0].symbol == "OTHER" && all_books[0].book.best_bid.quantity == 5);
+        CHECK(all_books[1].symbol == "INACTIVE" && all_books[1].book.live_orders == 0);
+        CHECK(all_books[2].symbol == "IWM" && all_books[2].book.best_ask.quantity == 7);
+        CHECK(all_books[3].symbol == "AAPL" && all_books[3].book.best_bid.price_ticks == 1'999'999'900U);
+    }
+    std::istringstream unmapped(capture);
+    const auto unknown_locate = hft::feed::replay_itch_all_books(unmapped, 1, all_books);
+    CHECK(unknown_locate.status == ItchReplayStatus::BookInconsistent && unknown_locate.failure_message == 5);
 }
 
 void test_price_bitmap_boundaries() {

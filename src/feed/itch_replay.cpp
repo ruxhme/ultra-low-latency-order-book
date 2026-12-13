@@ -20,9 +20,9 @@ namespace {
 // Each live order holds a stable iterator into its side's ordered price levels.
 class SparseReplayBook {
 public:
-    explicit SparseReplayBook(std::size_t capacity) : capacity_(capacity) {
+    explicit SparseReplayBook(std::size_t capacity, bool reserve_orders = true) : capacity_(capacity) {
         if (capacity >= UINT32_MAX) throw std::invalid_argument("book capacity is too large");
-        orders_.reserve(capacity);
+        if (reserve_orders) orders_.reserve(capacity);
     }
 
     bool apply(const MarketEvent& event) {
@@ -145,6 +145,8 @@ struct ReplayContext {
     std::span<const ItchReplayConfig> configs{};
     std::span<ItchReplayBookResult> results{};
     std::vector<ReplayBook> books{};
+    std::vector<ItchReplayNamedBookResult>* all_results{};
+    std::size_t maximum_live_orders{};
     // Zero means unselected. Other entries are one-based book slots.
     std::vector<std::uint16_t> by_locate{};
     std::unordered_map<std::uint64_t, std::size_t> by_symbol{};
@@ -153,6 +155,11 @@ struct ReplayContext {
     bool starts_with_itch_open{};
     bool ends_with_itch_close{};
     bool data_after_itch_close{};
+
+    ItchReplayBookResult& book_result(std::size_t index) noexcept {
+        if (all_results) return (*all_results)[index];
+        return results[index];
+    }
 
     bool fail(ItchReplayStatus status, std::size_t book = no_replay_book) noexcept {
         result.status = status;
@@ -171,10 +178,42 @@ std::uint64_t symbol_key(std::string_view symbol) noexcept {
     return key;
 }
 
+bool observe_book(ReplayContext& context, std::size_t index,
+                  std::span<const std::byte> message, const BookSnapshot& snapshot) noexcept;
+
+bool register_all_symbol(ReplayContext& context, std::span<const std::byte> message,
+                         std::string_view symbol, std::uint16_t locate) {
+    if (locate == 0 || symbol.empty() || symbol.find('\0') != std::string_view::npos)
+        return context.fail(ItchReplayStatus::MalformedMessage);
+    const auto key = symbol_key(symbol);
+    const auto slot = context.by_locate[locate];
+    const auto selected = context.by_symbol.find(key);
+    if (slot != 0 || selected != context.by_symbol.end()) {
+        if (slot == 0 || selected == context.by_symbol.end() || selected->second + 1U != slot)
+            return context.fail(ItchReplayStatus::MalformedMessage);
+        return true;
+    }
+
+    const auto index = context.books.size();
+    try {
+        auto& book = context.books.emplace_back();
+        book.sparse.emplace(context.maximum_live_orders, false);
+        auto& result = context.all_results->emplace_back();
+        result.symbol = symbol;
+        result.stock_locate = locate;
+        context.by_symbol.emplace(key, index);
+    } catch (...) {
+        return context.fail(ItchReplayStatus::BookConstructionFailed, index);
+    }
+    context.by_locate[locate] = static_cast<std::uint16_t>(index + 1U);
+    return context.observer.on_snapshot == nullptr || observe_book(context, index, message, {});
+}
+
 bool register_symbol(ReplayContext& context, std::span<const std::byte> message,
                      std::uint16_t locate) {
     auto symbol = std::string_view(reinterpret_cast<const char*>(message.data() + 11), 8);
     while (!symbol.empty() && symbol.back() == ' ') symbol.remove_suffix(1);
+    if (context.all_results) return register_all_symbol(context, message, symbol, locate);
     if (symbol.find('\0') != std::string_view::npos) return true;
     const auto selected = context.by_symbol.find(symbol_key(symbol));
     if (selected == context.by_symbol.end()) return true;
@@ -243,11 +282,16 @@ bool replay_message(void* opaque, std::span<const std::byte> message) noexcept {
     if (context.by_locate.empty()) return true;
     if (inspected.message_type == 'R')
         return register_symbol(context, message, inspected.instrument_id);
+    if (inspected.kind == MarketEventKind::Administrative) return true;
     const auto slot = context.by_locate[inspected.instrument_id];
-    if (slot == 0 || inspected.kind == MarketEventKind::Administrative) return true;
+    if (slot == 0) {
+        if (context.all_results && inspected.kind != MarketEventKind::Trade)
+            return context.fail(ItchReplayStatus::BookInconsistent);
+        return true;
+    }
 
     const std::size_t index = slot - 1U;
-    auto& result = context.results[index];
+    auto& result = context.book_result(index);
     auto& book = context.books[index];
     ++result.instrument_events;
     auto event = itch::decode(message).event;
@@ -276,6 +320,42 @@ bool adapt_observer(void* opaque, std::size_t, std::uint64_t record,
                     std::span<const std::byte> message, const BookSnapshot& book) noexcept {
     const auto& observer = *static_cast<ItchReplayObserver*>(opaque);
     return observer.on_snapshot(observer.context, record, message, book);
+}
+
+ItchReplaySessionResult run_replay(std::istream& input, ReplayContext& context,
+                                  bool buffered) noexcept {
+    const auto read_records = buffered ? read_binary_file_buffered : read_binary_file;
+    const auto binary = read_records(input, replay_message, &context);
+    auto& result = context.result;
+    result.binary_file_status = binary.status;
+    result.messages = binary.messages;
+    result.bytes_read = binary.bytes_read;
+    if (binary.status == BinaryFileStatus::HandlerStopped) return result;
+    // Some public Nasdaq archives end at the ITCH End of Messages record.
+    const bool complete_itch_archive = binary.status == BinaryFileStatus::MissingEndOfSession &&
+        context.starts_with_itch_open && context.ends_with_itch_close && !context.data_after_itch_close;
+    if (binary.status != BinaryFileStatus::EndOfSession && !complete_itch_archive) {
+        result.status = ItchReplayStatus::BinaryFileError;
+        return result;
+    }
+    for (std::size_t index = 0; index < context.books.size(); ++index) {
+        if (context.book_result(index).stock_locate == 0) {
+            result.status = ItchReplayStatus::SymbolNotFound;
+            result.failure_book = index;
+            return result;
+        }
+    }
+    if (context.all_results && context.books.empty()) {
+        result.status = ItchReplayStatus::SymbolNotFound;
+        return result;
+    }
+    for (std::size_t index = 0; index < context.books.size(); ++index) {
+        auto& book = context.book_result(index);
+        book.has_book = true;
+        book.book = context.books[index].snapshot();
+    }
+    result.status = ItchReplayStatus::Complete;
+    return result;
 }
 
 } // namespace
@@ -311,33 +391,26 @@ ItchReplaySessionResult replay_itch_books(std::istream& input,
         return {ItchReplayStatus::BookConstructionFailed};
     }
 
-    const auto read_records = buffered ? read_binary_file_buffered : read_binary_file;
-    const auto binary = read_records(input, replay_message, &context);
-    auto& result = context.result;
-    result.binary_file_status = binary.status;
-    result.messages = binary.messages;
-    result.bytes_read = binary.bytes_read;
-    if (binary.status == BinaryFileStatus::HandlerStopped) return result;
-    // Some public Nasdaq archives end at the ITCH End of Messages record.
-    const bool complete_itch_archive = binary.status == BinaryFileStatus::MissingEndOfSession &&
-        context.starts_with_itch_open && context.ends_with_itch_close && !context.data_after_itch_close;
-    if (binary.status != BinaryFileStatus::EndOfSession && !complete_itch_archive) {
-        result.status = ItchReplayStatus::BinaryFileError;
-        return result;
+    return run_replay(input, context, buffered);
+}
+
+ItchReplaySessionResult replay_itch_all_books(std::istream& input, std::size_t maximum_live_orders,
+                                            std::vector<ItchReplayNamedBookResult>& books,
+                                            ItchReplayBooksObserver observer) noexcept {
+    books.clear();
+    if (maximum_live_orders == 0 || maximum_live_orders >= UINT32_MAX)
+        return {ItchReplayStatus::InvalidConfiguration};
+    ReplayContext context{};
+    context.all_results = &books;
+    context.maximum_live_orders = maximum_live_orders;
+    context.observer = observer;
+    try {
+        context.by_locate.resize(static_cast<std::size_t>(UINT16_MAX) + 1U);
+        context.books.reserve(UINT16_MAX);
+    } catch (...) {
+        return {ItchReplayStatus::BookConstructionFailed};
     }
-    for (std::size_t index = 0; index < results.size(); ++index) {
-        if (results[index].stock_locate == 0) {
-            result.status = ItchReplayStatus::SymbolNotFound;
-            result.failure_book = index;
-            return result;
-        }
-    }
-    for (std::size_t index = 0; index < results.size(); ++index) {
-        results[index].has_book = true;
-        results[index].book = context.books[index].snapshot();
-    }
-    result.status = ItchReplayStatus::Complete;
-    return result;
+    return run_replay(input, context, true);
 }
 
 ItchReplayResult replay_itch_binary_file(std::istream& input, const ItchReplayConfig& config,

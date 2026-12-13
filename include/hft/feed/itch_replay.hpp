@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <istream>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace hft::feed {
 
@@ -67,6 +69,10 @@ struct ItchReplayBookResult {
 
 struct ItchReplayResult : ItchReplaySessionResult, ItchReplayBookResult {};
 
+struct ItchReplayNamedBookResult : ItchReplayBookResult {
+    std::string symbol;
+};
+
 struct ItchReplayBooksObserver {
     void* context{};
     // Book indexes follow the order of the requested symbols. A system event
@@ -80,6 +86,12 @@ struct ItchReplayBooksObserver {
 [[nodiscard]] ItchReplaySessionResult replay_itch_books(
     std::istream& input, std::span<const ItchReplayConfig> configs,
     std::span<ItchReplayBookResult> books, ItchReplayBooksObserver observer = {}) noexcept;
+
+// Creates a sparse book on each Stock Directory assignment, in directory order.
+// The observer also receives the first directory record for each new book.
+[[nodiscard]] ItchReplaySessionResult replay_itch_all_books(
+    std::istream& input, std::size_t maximum_live_orders,
+    std::vector<ItchReplayNamedBookResult>& books, ItchReplayBooksObserver observer = {}) noexcept;
 
 // Replays a BinaryFILE stream or a Nasdaq ITCH archive delimited by the
 // Start and End of Messages system events. If a symbol is specified,
