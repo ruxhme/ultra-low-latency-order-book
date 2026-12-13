@@ -460,8 +460,23 @@ void test_nasdaq_itch_compact_prices() {
     };
     NonSeekable buffer(capture);
     std::istream non_seekable(&buffer);
-    CHECK(hft::feed::replay_itch_binary_file(non_seekable, config).status ==
-          ItchReplayStatus::PriceIndexNeedsSeekableInput);
+    const auto streamed = hft::feed::replay_itch_binary_file(non_seekable, config);
+    CHECK(streamed.status == ItchReplayStatus::Complete);
+    CHECK(streamed.messages == result.messages && streamed.bytes_read == capture.size());
+    CHECK(streamed.indexed_prices == 3 && streamed.book.live_orders == 3);
+    CHECK(streamed.book.best_ask.price_ticks == 10'111 && streamed.book.best_bid.price_ticks == 1);
+
+    // A replace at the live-order limit can introduce a new best price.
+    std::string at_capacity;
+    append_binary_file_record(at_capacity, make_stock_directory(14, "AAPL"));
+    append_binary_file_record(at_capacity, make_add(1, 14, 'S', 20, highest));
+    append_binary_file_record(at_capacity, make_replace(14, 1, 2, 4, 1));
+    append_binary_file_record(at_capacity, {});
+    const hft::feed::ItchReplayConfig one_order{"AAPL", 0, 1, 1, true};
+    std::istringstream full_book(at_capacity);
+    const auto replaced = hft::feed::replay_itch_binary_file(full_book, one_order);
+    CHECK(replaced.status == ItchReplayStatus::Complete && replaced.book.live_orders == 1);
+    CHECK(replaced.book.best_ask.price_ticks == 1 && replaced.book.best_ask.quantity == 4);
 
     const auto reject = [](void*, std::uint64_t, std::span<const std::byte>,
                            const hft::BookSnapshot&) noexcept { return false; };

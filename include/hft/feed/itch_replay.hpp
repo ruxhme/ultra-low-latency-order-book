@@ -19,8 +19,8 @@ enum class ItchReplayStatus {
     BookInconsistent,
     SymbolNotFound,
     InvalidConfiguration,
-    PriceIndexNeedsSeekableInput,
-    ObserverRejected
+    ObserverRejected,
+    BookAllocationFailed
 };
 
 struct ItchReplayConfig {
@@ -28,8 +28,8 @@ struct ItchReplayConfig {
     std::uint32_t price_units_per_tick{};
     std::uint64_t maximum_price_ticks{1'000'000};
     std::size_t maximum_live_orders{65'536};
-    // Build a price index in a first pass. Requires a seekable stream and a
-    // zero price_units_per_tick. Snapshots use exact ITCH Price(4) units.
+    // Create price levels as they arrive, including on non-seekable input.
+    // Requires a zero price_units_per_tick. Snapshots use exact Price(4) units.
     bool compact_prices{};
 };
 
@@ -57,7 +57,6 @@ struct ItchReplayResult {
     std::size_t indexed_prices{};
     std::uint32_t lowest_price_units{};
     std::uint32_t highest_price_units{};
-    double price_index_seconds{};
 };
 
 // Replays a BinaryFILE stream or a Nasdaq ITCH archive delimited by the

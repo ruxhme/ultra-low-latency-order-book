@@ -30,6 +30,9 @@ flowchart LR
   K -->|l2_data| L[Sequence-checked market-by-price book]
   K -->|market_trades| M[Deduplicated public trades]
   K -->|heartbeats| N[Feed liveness]
+  R1[Historical ITCH file or stdin] --> R2[Buffered framing and ITCH validation]
+  R2 --> R3[Select stock locate and decode order events]
+  R3 --> R4[One-pass sparse replay book]
 ```
 
 The book stores a configured dense tick window in flat arrays using 64-bit integer tick coordinates, uses a hierarchical bitmap to find the next occupied price, keeps FIFO orders in intrusive index-linked queues, and indexes order IDs with a preallocated open-addressed table. The book provisions its vectors in the constructor; `submit()` performs no heap allocation. A test instruments global allocation calls while exercising the hot path. One book instance owns one instrument and must be mutated by only one thread. Because price levels are dense arrays, memory use depends on the configured window width even though tick values themselves are 64-bit.
@@ -46,7 +49,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Cache and thread topology | 64-byte `Command` and `MarketEvent`, cache-line-separated SPSC indices, producer/consumer demonstration, concurrent ring-order test. Linux CPU pinning is best-effort. |
 | Price and order storage | 64-bit integer ticks over a configured dense range, flat level arrays, hierarchical bitmap, intrusive order links, preallocated ID table; wide-tick test. |
 | Binary market-data pipeline | UDP multicast, Linux `recvmmsg`, MoldUDP64 sequencing and bounded retransmission recovery, all 23 ITCH 5.0 type IDs, 64-byte event ring, atomic packet batches, and a bounded ordered retry buffer for event-ring backpressure; every type, malformed-size, and retry path tested. |
-| Historical exchange-data replay | Streaming Nasdaq BinaryFILE framing, complete-session/truncation checks, ITCH decode, Stock Directory symbol lookup, and optional single-symbol book reconstruction; fixture tests cover scan-only and book modes. |
+| Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, Stock Directory lookup, and exact single-symbol reconstruction in one pass. Fixture tests cover non-seekable input, and an independent verifier checks the full AAPL session. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -145,7 +148,11 @@ gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch -
 
 Without `--symbol`, replay validates and decodes the file and counts unrecognized message types. With a symbol, it resolves the day's stock locate from the ITCH Stock Directory and applies that instrument's order events to a bounded book. Choose `--price-units-per-tick` so every displayed price in the capture is an exact multiple of that unit. Set `--max-price-ticks` high enough for the session's highest price at that scale. The file's record ordinal is a local replay identifier. Live MoldUDP64 sequence numbers are part of the packet transport. This offline path exercises archive framing, ITCH decoding, and book updates. See Nasdaq's [public ITCH archives](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/), [BinaryFILE specification](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/binaryfile.pdf), and [ITCH 5.0 specification](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification.pdf).
 
-Use `--compact-prices` for a symbol whose order prices span a wide range. The first pass collects the distinct prices from its Add and Replace messages and assigns each one a consecutive slot in price order. The second pass uses those slots in the existing book and reports prices in the original ITCH Price(4) units, where one unit is $0.0001. Both passes read 256 KiB blocks and use payloads directly from the block buffer. Memory for price levels scales with the number of distinct prices. This mode requires a seekable, uncompressed file and sets the price scale and range automatically. The explicit price scale mode also works with stdin.
+Use `--compact-prices` for a symbol whose order prices span a wide range. This mode reads 256 KiB blocks in one pass and applies orders as they arrive. An order ID hash table points directly to the order's bid or ask level. The ordered price maps create levels on demand and remove them when the last order leaves. A separate set counts distinct session prices for reporting. Prices stay in the original ITCH Price(4) units, where one unit is $0.0001. The replay accepts an uncompressed file or stdin, including a pipe from gzip.
+
+```sh
+gzip -dc build/session.gz | ./build/hft replay-itch - --symbol AAPL --compact-prices
+```
 
 #### Full session replay on Linux
 
@@ -215,6 +222,17 @@ The optimized replay completed the same July 30, 2019 capture in a median **8.08
 | Buffered reads and selective event decoding | 8.08 s (8.05–8.09) | 2.82 s | 34.94 | 10.9 MiB |
 
 The timings include both file passes, price indexing, validation, and book updates. Download, decompression, and reference verification ran before the benchmark. The reference matched all **1,299,187 AAPL book updates** again with zero mismatches. Each timed replay processed **282,229,684 records**, indexed all **5,597 prices**, and reached End of Messages with an empty book.
+
+#### One-pass AAPL replay
+
+The one-pass replay completed the same July 30, 2019 capture in a median **4.97 s**, down from the previously recorded **8.08 s**. A fresh comparison ran both versions three times each in alternating order on the same GitHub-hosted Intel Xeon 6975P-C VM with Ubuntu 24.04.5 and GCC 13.3.0 in Release mode. The two-pass commit `266e18f` took **7.98 s** on that runner. One-pass replay cut wall time by **37.7%** for a **1.61× speedup**. Timings start with the uncompressed file and include validation and book reconstruction. [Benchmark and verifier logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/49009952121)
+
+| Full AAPL replay | Median elapsed (range) | Median million records/s | Peak RSS across runs |
+| --- | ---: | ---: | ---: |
+| Two passes, same runner | 7.98 s (7.97–7.98) | 35.38 | 10.9 MiB |
+| One pass with sparse price levels | 4.97 s (4.94–5.00) | 56.80 | 8.5 MiB |
+
+The independent verifier matched the live order count and best bid and ask prices, quantities, and order counts after all **1,299,187 AAPL book updates**. Both versions processed **282,229,684 records**, accepted **5,597 distinct prices** from **$0.0001 to $199,999.99**, and ended with an empty book. The one-pass path also passed regression tests with non-seekable input and a replacement at the live-order limit.
 
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
 
