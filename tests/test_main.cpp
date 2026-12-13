@@ -497,6 +497,62 @@ void test_nasdaq_itch_compact_prices() {
     CHECK(malformed.status == ItchReplayStatus::MalformedMessage && malformed.failure_message == 9);
 }
 
+void test_nasdaq_itch_multiple_books() {
+    using hft::feed::ItchReplayStatus;
+    std::string capture;
+    append_binary_file_record(capture, make_stock_directory(16, "IWM"));
+    append_binary_file_record(capture, make_stock_directory(14, "AAPL"));
+    append_binary_file_record(capture, make_add(42, 14, 'B', 20, 1));
+    append_binary_file_record(capture, make_add(42, 16, 'S', 11, 1'530'000));
+    append_binary_file_record(capture, make_add(42, 12, 'B', 5, 100));
+    append_binary_file_record(capture, make_replace(14, 42, 43, 9, 1'999'999'900U));
+    append_binary_file_record(capture, make_execution('E', 16, 42, 4, 1));
+    append_binary_file_record(capture, {});
+
+    std::array<hft::feed::ItchReplayConfig, 2> configs{{
+        {"AAPL", 0, 1, 1, true}, {"iwm", 0, 1, 1, true}}};
+    std::array<hft::feed::ItchReplayBookResult, 2> books{};
+    struct Observations {
+        std::array<std::size_t, 4> books{};
+        std::size_t size{};
+    } observations;
+    const auto observer = [](void* opaque, std::size_t index, std::uint64_t,
+                             std::span<const std::byte>, const hft::BookSnapshot&) noexcept {
+        auto& log = *static_cast<Observations*>(opaque);
+        if (log.size == log.books.size()) return false;
+        log.books[log.size++] = index;
+        return true;
+    };
+    std::istringstream input(capture);
+    const auto replay = hft::feed::replay_itch_books(input, configs, books, {&observations, observer});
+    CHECK(replay.status == ItchReplayStatus::Complete && replay.messages == 7);
+    CHECK(replay.bytes_read == capture.size());
+    CHECK(books[0].stock_locate == 14 && books[0].book_events == 2 && books[0].indexed_prices == 2);
+    CHECK(books[0].book.best_bid.price_ticks == 1'999'999'900U && books[0].book.best_bid.quantity == 9);
+    CHECK(books[1].stock_locate == 16 && books[1].book_events == 2 && books[1].indexed_prices == 1);
+    CHECK(books[1].book.best_ask.price_ticks == 1'530'000 && books[1].book.best_ask.quantity == 7);
+    const std::array<std::size_t, 4> expected_route{0, 1, 0, 1};
+    CHECK(observations.size == expected_route.size() && observations.books == expected_route);
+
+    std::istringstream missing(capture);
+    configs[1].symbol = "MISSING";
+    const auto absent = hft::feed::replay_itch_books(missing, configs, books);
+    CHECK(absent.status == ItchReplayStatus::SymbolNotFound && absent.failure_book == 1);
+
+    std::istringstream duplicate(capture);
+    configs[1].symbol = "aapl";
+    const auto repeated = hft::feed::replay_itch_books(duplicate, configs, books);
+    CHECK(repeated.status == ItchReplayStatus::InvalidConfiguration && repeated.failure_book == 1);
+
+    std::string conflict;
+    configs[1].symbol = "IWM";
+    append_binary_file_record(conflict, make_stock_directory(14, "AAPL"));
+    append_binary_file_record(conflict, make_stock_directory(14, "IWM"));
+    std::istringstream conflicting(conflict);
+    const auto reused = hft::feed::replay_itch_books(conflicting, configs, books);
+    CHECK(reused.status == ItchReplayStatus::MalformedMessage && reused.failure_book == 1);
+}
+
 void test_price_bitmap_boundaries() {
     hft::PriceBitmap empty(0);
     CHECK(empty.first() == hft::PriceBitmap::npos);
@@ -1823,6 +1879,7 @@ int main() {
     run_test("Nasdaq BinaryFILE streaming and truncation checks", test_nasdaq_binary_file_reader);
     run_test("Nasdaq ITCH BinaryFILE replay and book reconstruction", test_nasdaq_itch_binaryfile_replay);
     run_test("Nasdaq ITCH compact replay preserves exact prices", test_nasdaq_itch_compact_prices);
+    run_test("Nasdaq ITCH replay isolates interleaved symbol books", test_nasdaq_itch_multiple_books);
     run_test("price bitmap boundaries and hierarchy", test_price_bitmap_boundaries);
     run_test("price-time priority and partial fills", test_order_book_price_time_and_partial_fills);
     run_test("cancel, replace priority, and IOC", test_order_book_cancel_replace_and_ioc);

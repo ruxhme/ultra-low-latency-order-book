@@ -165,19 +165,31 @@ bool compare_snapshot(void* context, std::uint64_t record, std::span<const std::
     return true;
 }
 
-int verify(const char* path, const hft::feed::ItchReplayConfig& config,
+constexpr std::string_view order_types = "AFECXDU";
+
+struct ReferenceInstrument {
+    ReferenceBook book;
+    std::vector<ReferenceSnapshot> expected;
+    std::uint32_t locate{};
+    std::uint64_t checked{};
+    std::size_t peak{};
+    std::array<std::uint64_t, order_types.size()> order_counts{};
+};
+
+bool compare_instrument(void* context, std::size_t index, std::uint64_t record,
+                        std::span<const std::byte> message, const hft::BookSnapshot& book) noexcept {
+    auto& comparisons = *static_cast<std::vector<Comparison>*>(context);
+    return index < comparisons.size() && compare_snapshot(&comparisons[index], record, message, book);
+}
+
+int verify(const char* path, std::span<const hft::feed::ItchReplayConfig> configs,
            std::uint64_t& records) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open input");
-    ReferenceBook reference;
-    std::vector<ReferenceSnapshot> expected;
-    std::uint32_t stock_locate = 0;
-    std::uint64_t checked = 0;
-    std::size_t peak = 0;
+    std::vector<ReferenceInstrument> reference(configs.size());
+    std::unordered_map<std::uint32_t, std::size_t> by_locate;
     std::string system_events;
     bool zero_length_footer = false;
-    constexpr std::string_view order_types = "AFECXDU";
-    std::array<std::uint64_t, order_types.size()> order_counts{};
     std::array<unsigned char, 65'535> payload;
     for (;;) {
         std::array<unsigned char, 2> length;
@@ -207,34 +219,51 @@ int verify(const char* path, const hft::feed::ItchReplayConfig& config,
             if (!std::string_view("OSQMEC").starts_with(system_events) ||
                 (code == 'O' && records != 1))
                 throw std::runtime_error("unexpected System Event sequence");
-            const auto snapshot = reference.snapshot();
-            expected.push_back({records, snapshot});
-            print_checkpoint(code, records, integer(message, 5, 6), snapshot);
+            for (std::size_t index = 0; index < reference.size(); ++index) {
+                auto& instrument = reference[index];
+                const auto snapshot = instrument.book.snapshot();
+                instrument.expected.push_back({records, snapshot});
+                std::cout << "symbol=" << configs[index].symbol << ' ';
+                print_checkpoint(code, records, integer(message, 5, 6), snapshot);
+            }
         }
         if (type == 'R' && message.size() == 39) {
             auto stock = std::string_view(reinterpret_cast<const char*>(message.data() + 11), 8);
             const auto last = stock.find_last_not_of(' ');
-            if (last != std::string_view::npos && stock.substr(0, last + 1) == config.symbol) {
-                if (stock_locate != 0 || locate == 0) throw std::runtime_error("invalid symbol directory");
-                stock_locate = locate;
+            if (last != std::string_view::npos) stock = stock.substr(0, last + 1);
+            for (std::size_t index = 0; index < reference.size(); ++index) {
+                if (stock != configs[index].symbol) continue;
+                auto& instrument = reference[index];
+                if (instrument.locate != 0 || locate == 0 || !by_locate.emplace(locate, index).second)
+                    throw std::runtime_error("invalid symbol directory");
+                instrument.locate = locate;
             }
         }
         const auto order_type = order_types.find(type);
-        if (stock_locate == 0 || locate != stock_locate || order_type == std::string_view::npos) continue;
-        reference.apply(message);
-        const auto snapshot = reference.snapshot();
-        expected.push_back({records, snapshot});
-        peak = std::max(peak, snapshot.live_orders);
-        ++checked;
-        ++order_counts[order_type];
+        if (order_type == std::string_view::npos) continue;
+        const auto selected = by_locate.find(locate);
+        if (selected == by_locate.end()) continue;
+        auto& instrument = reference[selected->second];
+        instrument.book.apply(message);
+        const auto snapshot = instrument.book.snapshot();
+        instrument.expected.push_back({records, snapshot});
+        instrument.peak = std::max(instrument.peak, snapshot.live_orders);
+        ++instrument.checked;
+        ++instrument.order_counts[order_type];
     }
-    if (system_events != "OSQMEC" || checked == 0)
-        throw std::runtime_error("missing complete session or symbol book updates");
+    if (system_events != "OSQMEC") throw std::runtime_error("missing complete session");
+    std::vector<Comparison> comparisons;
+    for (std::size_t index = 0; index < reference.size(); ++index) {
+        if (reference[index].checked == 0) throw std::runtime_error("missing symbol book updates");
+        comparisons.push_back({reference[index].expected,
+            configs[index].compact_prices ? 1U : configs[index].price_units_per_tick});
+    }
     input.clear();
     input.seekg(0);
     if (!input) throw std::runtime_error("cannot rewind input for replay");
-    Comparison comparison{expected, config.compact_prices ? 1U : config.price_units_per_tick};
-    const auto replay = hft::feed::replay_itch_binary_file(input, config, {&comparison, compare_snapshot});
+    std::vector<hft::feed::ItchReplayBookResult> books(configs.size());
+    const auto replay = hft::feed::replay_itch_books(input, configs, books,
+                                                   {&comparisons, compare_instrument});
     if (replay.status != hft::feed::ItchReplayStatus::Complete) {
         records = replay.failure_message;
         if (replay.status == hft::feed::ItchReplayStatus::ObserverRejected)
@@ -242,26 +271,30 @@ int verify(const char* path, const hft::feed::ItchReplayConfig& config,
         throw std::runtime_error("production replay failed with status " +
                                  std::to_string(static_cast<int>(replay.status)));
     }
-    if (replay.messages != records || replay.stock_locate != stock_locate ||
-        comparison.matched != expected.size())
-        throw std::runtime_error("production replay did not match the complete reference");
-    std::cout << "verified records=" << records << " system_events=" << system_events
-              << " zero_length_footer=" << (zero_length_footer ? "yes" : "no")
-              << " symbol=" << config.symbol << " stock_locate=" << stock_locate
-              << " comparisons=" << checked << " peak_live_orders=" << peak;
-    for (std::size_t i = 0; i < order_types.size(); ++i)
-        std::cout << ' ' << order_types[i] << '=' << order_counts[i];
-    std::cout << '\n';
+    if (replay.messages != records) throw std::runtime_error("production record count differs");
+    for (std::size_t index = 0; index < books.size(); ++index) {
+        const auto& instrument = reference[index];
+        if (books[index].stock_locate != instrument.locate ||
+            comparisons[index].matched != instrument.expected.size())
+            throw std::runtime_error("production replay did not match the complete symbol reference");
+        std::cout << "verified records=" << records << " system_events=" << system_events
+                  << " zero_length_footer=" << (zero_length_footer ? "yes" : "no")
+                  << " symbol=" << configs[index].symbol << " stock_locate=" << instrument.locate
+                  << " comparisons=" << instrument.checked << " peak_live_orders=" << instrument.peak;
+        for (std::size_t i = 0; i < order_types.size(); ++i)
+            std::cout << ' ' << order_types[i] << '=' << instrument.order_counts[i];
+        std::cout << '\n';
+    }
     return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool compact = argc == 4 && std::string_view(argv[3]) == "--compact-prices";
+    const bool compact = argc >= 4 && std::string_view(argv[argc - 1]) == "--compact-prices";
     if (argc != 5 && !compact) {
-        std::cerr << "usage: verify_itch_session FILE SYMBOL "
-                     "[--compact-prices | PRICE_UNITS_PER_TICK MAX_PRICE_TICKS]\n";
+        std::cerr << "usage: verify_itch_session FILE SYMBOL [SYMBOL ...] --compact-prices\n"
+                     "       verify_itch_session FILE SYMBOL PRICE_UNITS_PER_TICK MAX_PRICE_TICKS\n";
         return 2;
     }
     std::uint64_t records = 0;
@@ -273,7 +306,12 @@ int main(int argc, char** argv) {
             config.price_units_per_tick = parse_positive(argv[3]);
             config.maximum_price_ticks = parse_positive(argv[4]);
         }
-        return verify(argv[1], config, records);
+        std::vector<hft::feed::ItchReplayConfig> configs;
+        for (int index = 2; index < (compact ? argc - 1 : 3); ++index) {
+            config.symbol = argv[index];
+            configs.push_back(config);
+        }
+        return verify(argv[1], configs, records);
     } catch (const std::exception& error) {
         std::cerr << "verification failed at record " << records << ": " << error.what() << '\n';
         return 1;

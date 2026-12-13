@@ -31,8 +31,8 @@ flowchart LR
   K -->|market_trades| M[Deduplicated public trades]
   K -->|heartbeats| N[Feed liveness]
   R1[Historical ITCH file or stdin] --> R2[Buffered framing and ITCH validation]
-  R2 --> R3[Select stock locate and decode order events]
-  R3 --> R4[One-pass sparse replay book]
+  R2 --> R3[Route by stock locate and decode selected orders]
+  R3 --> R4[One sparse replay book per symbol]
 ```
 
 The book stores a configured dense tick window in flat arrays using 64-bit integer tick coordinates, uses a hierarchical bitmap to find the next occupied price, keeps FIFO orders in intrusive index-linked queues, and indexes order IDs with a preallocated open-addressed table. The book provisions its vectors in the constructor; `submit()` performs no heap allocation. A test instruments global allocation calls while exercising the hot path. One book instance owns one instrument and must be mutated by only one thread. Because price levels are dense arrays, memory use depends on the configured window width even though tick values themselves are 64-bit.
@@ -49,7 +49,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Cache and thread topology | 64-byte `Command` and `MarketEvent`, cache-line-separated SPSC indices, producer/consumer demonstration, concurrent ring-order test. Linux CPU pinning is best-effort. |
 | Price and order storage | 64-bit integer ticks over a configured dense range, flat level arrays, hierarchical bitmap, intrusive order links, preallocated ID table; wide-tick test. |
 | Binary market-data pipeline | UDP multicast, Linux `recvmmsg`, MoldUDP64 sequencing and bounded retransmission recovery, all 23 ITCH 5.0 type IDs, 64-byte event ring, atomic packet batches, and a bounded ordered retry buffer for event-ring backpressure; every type, malformed-size, and retry path tested. |
-| Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, Stock Directory lookup, and exact single-symbol reconstruction in one pass. Fixture tests cover non-seekable input, and an independent verifier checks the full AAPL session. |
+| Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, Stock Directory lookup, and exact reconstruction of separate symbol books in one pass. Fixture tests cover non-seekable input and interleaved symbols. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -140,7 +140,7 @@ The listener expects a live IPv4 multicast feed carrying MoldUDP64 packets with 
 
 ### Offline Nasdaq ITCH BinaryFILE replay
 
-`replay-itch` validates each two-byte big-endian record length and applies the same ITCH wire checks as the live decoder. It builds full events only for the selected book. A BinaryFILE stream can finish with a zero-length footer. Nasdaq's public July 2019 archive finishes at clean EOF after the ITCH End of Messages event. Replay accepts that ending when the first record is Start of Messages and the last record is End of Messages. It rejects incomplete record lengths and payloads in either format. Pass an uncompressed file or stream the payload from gzip:
+`replay-itch` validates each two-byte big-endian record length and applies the same ITCH wire checks as the live decoder. It builds full events only for the selected books. A BinaryFILE stream can finish with a zero-length footer. Nasdaq's public July 2019 archive finishes at clean EOF after the ITCH End of Messages event. Replay accepts that ending when the first record is Start of Messages and the last record is End of Messages. It rejects incomplete record lengths and payloads in either format. Pass an uncompressed file or stream the payload from gzip:
 
 ```sh
 gzip -dc nasdaq_itch_sample.gz | ./build/hft replay-itch -
@@ -152,6 +152,13 @@ Use `--compact-prices` for a symbol whose order prices span a wide range. This m
 
 ```sh
 gzip -dc build/session.gz | ./build/hft replay-itch - --symbol AAPL --compact-prices
+```
+
+Repeat `--symbol` to replay multiple books from the same archive read. Replay resolves the requested names through ITCH Stock Directory records and uses a stock-locate lookup to route each order event to its own book. It reports archive totals once and prints a separate summary for each symbol. The `--max-orders` limit applies to each book.
+
+```sh
+./build/hft replay-itch build/session.itch --symbol AAPL --symbol IWM --compact-prices
+./build/verify_itch_session build/session.itch AAPL IWM --compact-prices
 ```
 
 #### Full session replay on Linux
@@ -233,6 +240,23 @@ The one-pass replay completed the same July 30, 2019 capture in a median **4.97 
 | One pass with sparse price levels | 4.97 s (4.94–5.00) | 56.80 | 8.5 MiB |
 
 The independent verifier matched the live order count and best bid and ask prices, quantities, and order counts after all **1,299,187 AAPL book updates**. Both versions processed **282,229,684 records**, accepted **5,597 distinct prices** from **$0.0001 to $199,999.99**, and ended with an empty book. The one-pass path also passed regression tests with non-seekable input and a replacement at the live-order limit.
+
+#### AAPL and IWM in one pass
+
+Replaying both books took a median **5.41 s** over the same July 30, 2019 capture. The historical AAPL-only reference was **4.97 s** on the Xeon runner above. On the AMD EPYC 7763 runner used for this comparison, that original commit `6f48157` took **5.25 s** and adding IWM to the new AAPL-only path added **0.22 s** (**4.3%**). Both builds used GCC 13.3.0 in Release mode on Ubuntu 24.04.5. Each mode ran three times in rotating order against the same uncompressed file. The timings include framing, validation and book reconstruction. [Benchmark and verifier logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/49069860186)
+
+| Full session replay | Median elapsed (range) | Median million records/s | Peak RSS across runs |
+| --- | ---: | ---: | ---: |
+| Original AAPL-only code, same runner | 5.25 s (5.24–5.25) | 53.78 | 8.3 MiB |
+| Current AAPL only | 5.18 s (5.12–5.23) | 54.47 | 8.3 MiB |
+| Current AAPL and IWM together | 5.41 s (5.40–5.41) | 52.21 | 8.7 MiB |
+
+The shared replay processed **282,229,684 archive records** once. The independent reference matched record order, live order count and best bid and ask prices, quantities and order counts after every update to either book. Both books ended empty.
+
+| Symbol | Stock locate | Book updates verified | Distinct prices | Peak live orders |
+| --- | ---: | ---: | ---: | ---: |
+| AAPL | 14 | 1,299,187 | 5,597 | 32,854 |
+| IWM | 4,323 | 1,727,273 | 1,241 | 788 |
 
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
 

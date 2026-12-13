@@ -41,16 +41,22 @@ struct ItchReplayObserver {
                         const BookSnapshot&) noexcept{};
 };
 
-struct ItchReplayResult {
+inline constexpr std::size_t no_replay_book = static_cast<std::size_t>(-1);
+
+struct ItchReplaySessionResult {
     ItchReplayStatus status{ItchReplayStatus::BinaryFileError};
     BinaryFileStatus binary_file_status{BinaryFileStatus::IoError};
     std::uint64_t messages{};
     std::uint64_t decoded_messages{};
     std::uint64_t unknown_type_messages{};
-    std::uint64_t instrument_events{};
-    std::uint64_t book_events{};
     std::uint64_t bytes_read{};
     std::uint64_t failure_message{};
+    std::size_t failure_book{no_replay_book};
+};
+
+struct ItchReplayBookResult {
+    std::uint64_t instrument_events{};
+    std::uint64_t book_events{};
     std::uint16_t stock_locate{};
     bool has_book{};
     BookSnapshot book{};
@@ -58,6 +64,22 @@ struct ItchReplayResult {
     std::uint32_t lowest_price_units{};
     std::uint32_t highest_price_units{};
 };
+
+struct ItchReplayResult : ItchReplaySessionResult, ItchReplayBookResult {};
+
+struct ItchReplayBooksObserver {
+    void* context{};
+    // Book indexes follow the order of the requested symbols. A system event
+    // is delivered once per book, or with no_replay_book for a scan.
+    bool (*on_snapshot)(void*, std::size_t, std::uint64_t, std::span<const std::byte>,
+                        const BookSnapshot&) noexcept{};
+};
+
+// Reads the archive once and routes selected records by ITCH stock locate.
+// Supply one result per requested symbol. An empty selection scans the file.
+[[nodiscard]] ItchReplaySessionResult replay_itch_books(
+    std::istream& input, std::span<const ItchReplayConfig> configs,
+    std::span<ItchReplayBookResult> books, ItchReplayBooksObserver observer = {}) noexcept;
 
 // Replays a BinaryFILE stream or a Nasdaq ITCH archive delimited by the
 // Start and End of Messages system events. If a symbol is specified,

@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -912,7 +913,7 @@ const char* binary_file_status_name(hft::feed::BinaryFileStatus status) noexcept
     return "unknown";
 }
 
-int run_itch_replay(std::string_view path, const hft::feed::ItchReplayConfig& config) {
+int run_itch_replay(std::string_view path, std::span<const hft::feed::ItchReplayConfig> configs) {
     std::ifstream file;
     std::istream* input = &std::cin;
     if (path != "-") {
@@ -924,12 +925,15 @@ int run_itch_replay(std::string_view path, const hft::feed::ItchReplayConfig& co
         input = &file;
     }
 
+    std::vector<hft::feed::ItchReplayBookResult> books(configs.size());
     const auto started = std::chrono::steady_clock::now();
-    const auto result = hft::feed::replay_itch_binary_file(*input, config);
+    const auto result = hft::feed::replay_itch_books(*input, configs, books);
     const auto elapsed = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
 
     if (result.status != hft::feed::ItchReplayStatus::Complete) {
+        const auto symbol = result.failure_book < configs.size()
+            ? configs[result.failure_book].symbol : std::string_view{};
         switch (result.status) {
         case hft::feed::ItchReplayStatus::BinaryFileError:
             std::cerr << "BinaryFILE replay failed (status "
@@ -947,13 +951,15 @@ int run_itch_replay(std::string_view path, const hft::feed::ItchReplayConfig& co
         case hft::feed::ItchReplayStatus::BookInconsistent:
             std::cerr << "order-book replay became inconsistent at record "
                       << result.failure_message
-                      << "; verify the symbol, price scale, and complete-session input\n";
+                      << " for " << symbol << "; verify the price scale and complete-session input\n";
             break;
         case hft::feed::ItchReplayStatus::SymbolNotFound:
-            std::cerr << "symbol not found in ITCH Stock Directory messages: " << config.symbol << '\n';
+            std::cerr << "symbol not found in ITCH Stock Directory messages: " << symbol << '\n';
             break;
         case hft::feed::ItchReplayStatus::InvalidConfiguration:
-            std::cerr << "invalid ITCH replay configuration\n";
+            std::cerr << "invalid ITCH replay configuration";
+            if (!symbol.empty()) std::cerr << " for " << symbol << " (invalid or duplicate symbol)";
+            std::cerr << '\n';
             break;
         case hft::feed::ItchReplayStatus::BookAllocationFailed:
             std::cerr << "replay book allocation failed at record " << result.failure_message << '\n';
@@ -977,29 +983,32 @@ int run_itch_replay(std::string_view path, const hft::feed::ItchReplayConfig& co
                                  ? "zero-length-footer" : "itch-end-of-messages")
               << " elapsed_s=" << elapsed
               << " messages_per_s=" << messages_per_second;
-    if (result.has_book) {
-        std::cout << " symbol=" << config.symbol << " stock_locate=" << result.stock_locate
-                  << " instrument_events=" << result.instrument_events
-                  << " book_events=" << result.book_events
+    if (books.empty()) std::cout << " book=not-requested";
+    if (books.size() > 1) std::cout << " books=" << books.size();
+    for (std::size_t index = 0; index < books.size(); ++index) {
+        const auto& config = configs[index];
+        const auto& book = books[index];
+        if (books.size() > 1) std::cout << "\nitch_book";
+        std::cout << " symbol=" << config.symbol << " stock_locate=" << book.stock_locate
+                  << " instrument_events=" << book.instrument_events
+                  << " book_events=" << book.book_events
                   << " price_units_per_tick=" << (config.compact_prices ? 1U : config.price_units_per_tick);
         if (config.compact_prices) {
-            std::cout << " indexed_prices=" << result.indexed_prices
-                      << " lowest_price4=" << result.lowest_price_units
-                      << " highest_price4=" << result.highest_price_units;
+            std::cout << " indexed_prices=" << book.indexed_prices
+                      << " lowest_price4=" << book.lowest_price_units
+                      << " highest_price4=" << book.highest_price_units;
         }
         std::cout
-                  << " live_orders=" << result.book.live_orders << " best_bid=";
-        if (result.book.best_bid.present)
-            std::cout << result.book.best_bid.price_ticks << ':' << result.book.best_bid.quantity;
+                  << " live_orders=" << book.book.live_orders << " best_bid=";
+        if (book.book.best_bid.present)
+            std::cout << book.book.best_bid.price_ticks << ':' << book.book.best_bid.quantity;
         else
             std::cout << "none";
         std::cout << " best_ask=";
-        if (result.book.best_ask.present)
-            std::cout << result.book.best_ask.price_ticks << ':' << result.book.best_ask.quantity;
+        if (book.book.best_ask.present)
+            std::cout << book.book.best_ask.price_ticks << ':' << book.book.best_ask.quantity;
         else
             std::cout << "none";
-    } else {
-        std::cout << " book=not-requested";
     }
     std::cout << '\n';
     return 0;
@@ -1011,7 +1020,7 @@ void usage(const char* program) {
               << "  " << program << " bench [pairs] [repetitions] [cpu]\n"
               << "  " << program << " bench-pipeline [pairs] [producer-cpu matcher-cpu]\n"
               << "  " << program << " bench-feed [packets]\n"
-              << "  " << program << " replay-itch <BinaryFILE|-> [--symbol SYMBOL]\n"
+              << "  " << program << " replay-itch <BinaryFILE|-> [--symbol SYMBOL]...\n"
               << "         [--compact-prices | --price-units-per-tick N [--max-price-ticks N]]\n"
               << "         [--max-orders N]\n"
               << "  " << program << " live <product-id> [seconds]\n"
@@ -1103,11 +1112,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         const std::string_view path(argv[2]);
-        std::string_view symbol{};
+        std::vector<std::string_view> symbols;
         std::uint64_t price_units_per_tick{};
         std::uint64_t maximum_price_ticks = 1'000'000;
         std::uint64_t maximum_live_orders = 65'536;
-        bool have_symbol = false;
         bool have_price_scale = false;
         bool have_max_price = false;
         bool have_max_orders = false;
@@ -1120,11 +1128,10 @@ int main(int argc, char** argv) {
                 ++index;
                 continue;
             }
-            if (option == "--symbol" && index + 1 < argc && !have_symbol &&
+            if (option == "--symbol" && index + 1 < argc &&
                 std::string_view(argv[index + 1]).size() <= 8U &&
                 !std::string_view(argv[index + 1]).empty()) {
-                symbol = argv[index + 1];
-                have_symbol = true;
+                symbols.emplace_back(argv[index + 1]);
                 index += 2;
                 continue;
             }
@@ -1157,15 +1164,20 @@ int main(int argc, char** argv) {
             std::cerr << "--compact-prices sets the price range and scale automatically\n";
             return 2;
         }
+        const bool have_symbol = !symbols.empty();
         if (have_symbol != (compact_prices || have_price_scale) ||
             (!have_symbol && (have_max_price || have_max_orders))) {
             std::cerr << "symbol replay requires --compact-prices or --price-units-per-tick; "
                          "book sizing options require --symbol\n";
             return 2;
         }
-        return run_itch_replay(path, {symbol, static_cast<std::uint32_t>(price_units_per_tick),
+        std::vector<hft::feed::ItchReplayConfig> configs;
+        configs.reserve(symbols.size());
+        for (const auto symbol : symbols)
+            configs.push_back({symbol, static_cast<std::uint32_t>(price_units_per_tick),
                                maximum_price_ticks, static_cast<std::size_t>(maximum_live_orders),
                                compact_prices});
+        return run_itch_replay(path, configs);
     }
     if (mode == "listen") {
         if (argc < 4) {
