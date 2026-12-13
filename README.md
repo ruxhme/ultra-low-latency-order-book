@@ -49,7 +49,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Cache and thread topology | 64-byte `Command` and `MarketEvent`, cache-line-separated SPSC indices, producer/consumer demonstration, concurrent ring-order test. Linux CPU pinning is best-effort. |
 | Price and order storage | 64-bit integer ticks over a configured dense range, flat level arrays, hierarchical bitmap, intrusive order links, preallocated ID table; wide-tick test. |
 | Binary market-data pipeline | UDP multicast, Linux `recvmmsg`, MoldUDP64 sequencing and bounded retransmission recovery, all 23 ITCH 5.0 type IDs, 64-byte event ring, atomic packet batches, and a bounded ordered retry buffer for event-ring backpressure; every type, malformed-size, and retry path tested. |
-| Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, Stock Directory lookup, and exact reconstruction of separate symbol books in one pass. Fixture tests cover non-seekable input and interleaved symbols. |
+| Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, and exact reconstruction of selected or all Stock Directory books in one pass. Fixture tests cover non-seekable input and interleaved symbols. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -161,6 +161,14 @@ Repeat `--symbol` to replay multiple books from the same archive read. Replay re
 ./build/verify_itch_session build/session.itch AAPL IWM --compact-prices
 ```
 
+Use `--all-symbols` to build a sparse book for every symbol in the Stock Directory. Books can grow up to the per-symbol `--max-orders` limit, which defaults to 65,536. The order tables grow as orders arrive, so directory entries without orders do not allocate a full order table. The CLI prints one summary per symbol in directory order.
+
+```sh
+./build/hft replay-itch build/session.itch --all-symbols
+gzip -dc build/session.gz | ./build/hft replay-itch - --all-symbols
+./build/verify_itch_session build/session.itch --all-symbols
+```
+
 #### Full session replay on Linux
 
 The July 30, 2019 Nasdaq main-market capture, [`07302019.NASDAQ_ITCH50.gz`](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz), matched Nasdaq's listed size of 3,662,140,094 bytes and passed gzip integrity checks. The observed archive SHA-256 was `c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a`. Each pass decoded **282,229,684 records** across **8,661,679,413 uncompressed bytes**, with zero unknown message types. The verifier saw all six ITCH System Events in order, from Start of Messages to End of Messages. [Full run and logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/48631530897)
@@ -257,6 +265,17 @@ The shared replay processed **282,229,684 archive records** once. The independen
 | --- | ---: | ---: | ---: | ---: |
 | AAPL | 14 | 1,299,187 | 5,597 | 32,854 |
 | IWM | 4,323 | 1,727,273 | 1,241 | 788 |
+
+#### All-symbol ITCH replay
+
+`--all-symbols` reconstructed **8,849 books** from the July 30, 2019 Nasdaq archive in one read of **282,229,684 records**. Of those books, **8,841** received order updates. The independent streaming reference matched the record sequence, live order count, and best bid and ask prices, quantities, and order counts after all **276,789,789 book updates**. It also checked the final symbol directory and book snapshots. Every book ended empty. [Benchmark and verifier logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/49070737386)
+
+Each mode ran three times in alternating order on the same GitHub-hosted Intel Xeon 6975P-C VM with Ubuntu 24.04.5 and GCC 13.3.0 in Release mode. Timing started with the uncompressed file and included validation and book reconstruction. The historical AAPL + IWM result was **5.41 s** on the AMD runner above. The same two-symbol commit, `8a19f88`, took **5.24 s** on this runner. All-symbol replay took **128.57 s**, about **24.5×** the wall time, while applying about **91×** as many book updates.
+
+| Full session replay | Median elapsed (range) | Median million records/s | Peak RSS across runs |
+| --- | ---: | ---: | ---: |
+| AAPL and IWM on the same runner | 5.24 s (5.21–5.24) | 53.88 | 8.9 MiB |
+| All 8,849 symbols | 128.57 s (123.29–130.11) | 2.20 | 288.9 MiB |
 
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
 
