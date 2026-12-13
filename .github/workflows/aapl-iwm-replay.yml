@@ -1,0 +1,63 @@
+name: AAPL and IWM replay comparison
+on:
+  push:
+    branches: [codex/aapl-iwm-replay]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 6f481574fc020c14c21b4d4073558d870090b473
+          path: baseline
+      - name: Record environment
+        run: |
+          lscpu
+          c++ --version
+          cat /etc/os-release
+          df -h .
+      - name: Build both versions using Release settings
+        run: |
+          sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo apt-get install -y -qq libboost-dev libssl-dev
+          cmake -S baseline -B baseline-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build baseline-build --parallel 4 --target hft
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+          c++ -std=c++20 -O3 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -I include tests/verify_itch_session.cpp build/libhft_core.a -o build/verify_itch_session
+      - name: Fetch and verify the public Nasdaq capture
+        run: |
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1500 --silent --show-error --continue-at - --output session.gz --write-out '%{size_download} bytes in %{time_total}s\n' 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz'
+          test "$(wc -c < session.gz)" -eq 3662140094
+          echo 'c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a  session.gz' | sha256sum -c
+          gzip -dc session.gz > session.itch
+          test "$(wc -c < session.itch)" -eq 8661679413
+      - name: Verify both books in a single replay
+        run: ./build/verify_itch_session session.itch AAPL IWM --compact-prices
+      - name: Compare AAPL and combined replay on the same machine
+        shell: bash
+        run: |
+          measure() {
+            local label="$1" binary="$2"
+            shift 2
+            echo "$label round $round"
+            /usr/bin/time -f 'elapsed=%es peak_rss=%MKiB user=%Us sys=%Ss' "$binary" replay-itch session.itch --symbol AAPL --compact-prices "$@"
+          }
+          for round in 1 2 3; do
+            case "$round" in
+              1) measure baseline ./baseline-build/hft
+                 measure current-aapl ./build/hft
+                 measure both ./build/hft --symbol IWM ;;
+              2) measure current-aapl ./build/hft
+                 measure both ./build/hft --symbol IWM
+                 measure baseline ./baseline-build/hft ;;
+              3) measure both ./build/hft --symbol IWM
+                 measure baseline ./baseline-build/hft
+                 measure current-aapl ./build/hft ;;
+            esac
+          done
