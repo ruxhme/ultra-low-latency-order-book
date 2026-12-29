@@ -67,7 +67,7 @@ void* operator new[](std::size_t size) { return ::operator new(size); }
 
 void* operator new(std::size_t size, std::align_val_t alignment) {
     void* memory = nullptr;
-    const auto align = static_cast<std::size_t>(alignment);
+    const auto align = std::max(static_cast<std::size_t>(alignment), sizeof(void*));
     if (::posix_memalign(&memory, align, size == 0 ? align : size) != 0)
         throw std::bad_alloc{};
     allocation_probe::record();
