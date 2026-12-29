@@ -23,7 +23,36 @@ jobs:
           c++ -std=c++20 -O3 -I include tests/verify_itch_session.cpp build/libhft_core.a -o build/verify_itch_session
       - name: Fetch and verify the public Nasdaq capture
         run: |
-          curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1500 --silent --show-error --continue-at - --output session.gz --write-out '%{size_download} bytes in %{time_total}s\n' 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz'
+          python3 - <<'PY_PARTS'
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          import subprocess
+
+          size = 3662140094
+          url = 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz'
+          workers = 8
+
+          def fetch(part):
+              path = Path(f'session.gz.part{part:02}')
+              first = part * size // workers
+              last = (part + 1) * size // workers - 1
+              params = ['curl', '-fLsS', '--retry', '2', '--connect-timeout', '15',
+                        '--max-time', '420', '--range', f'{first}-{last}', '-o', str(path),
+                        '-w', '%{http_code} %{time_total}', f'{url}?archive-part={part}']
+              status, seconds = subprocess.check_output(params, text=True).split()
+              assert status == '206' and path.stat().st_size == last - first + 1
+              print(f'{path}: {path.stat().st_size} bytes in {seconds}s', flush=True)
+              return path
+
+          with ThreadPoolExecutor(max_workers=workers) as pool:
+              parts = list(pool.map(fetch, range(workers)))
+          with open('session.gz', 'wb') as whole:
+              for path in parts:
+                  with path.open('rb') as part:
+                      while block := part.read(8 * 1024 * 1024):
+                          whole.write(block)
+                  path.unlink()
+          PY_PARTS
           test "$(wc -c < session.gz)" -eq 3662140094
           echo 'c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a  session.gz' | sha256sum -c
           gzip -dc session.gz > session.itch
