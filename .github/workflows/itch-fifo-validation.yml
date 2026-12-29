@@ -1,0 +1,52 @@
+name: Nasdaq FIFO simulator validation
+on:
+  push:
+    branches: [codex/itch-fifo-validation]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: |
+          sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo apt-get install -y -qq libboost-dev libssl-dev
+          lscpu | sed -n '/Model name/p'
+          c++ --version | head -n 1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+          c++ -std=c++20 -O3 -I include tests/extract_fifo_audit.cpp build/libhft_core.a -o build/extract_fifo_audit
+          c++ -std=c++20 -O3 -I include tests/verify_itch_session.cpp build/libhft_core.a -o build/verify_itch_session
+      - name: Fetch and verify the public Nasdaq capture
+        run: |
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1500 --silent --show-error --continue-at - --output session.gz --write-out '%{size_download} bytes in %{time_total}s\n' 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz'
+          test "$(wc -c < session.gz)" -eq 3662140094
+          echo 'c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a  session.gz' | sha256sum -c
+          gzip -dc session.gz > session.itch
+          test "$(wc -c < session.itch)" -eq 8661679413
+      - name: Verify public-book replay
+        run: ./build/verify_itch_session session.itch AAPL --compact-prices
+      - name: Sweep feed and order-entry latency and repeat the baseline
+        run: |
+          run_case() {
+            local delay="$1" crossing="$2" label="$3"
+            /usr/bin/time -f 'wall=%es peak_rss=%MKiB user=%Us sys=%Ss' \
+              ./build/hft simulate-itch session.itch --symbol AAPL --feed-latency-ns "$delay" \
+              --order-latency-ns "$delay" --crossing "$crossing" --fills-csv > "$label.csv"
+          }
+          run_case 10000 reject passive-10us
+          run_case 100000 reject passive-100us
+          run_case 1000000 reject passive-1ms
+          run_case 5000000 reject passive-5ms
+          run_case 5000000 take take-5ms
+          run_case 10000 reject repeated
+          cmp passive-10us.csv repeated.csv
+          sha256sum passive-*.csv take-5ms.csv
+      - name: Audit FIFO, latency, and fees against source orders
+        run: |
+          ./build/extract_fifo_audit session.itch > audit-events.tsv
+          python3 tests/audit_fifo_session.py audit-events.tsv passive-10us.csv passive-100us.csv passive-1ms.csv passive-5ms.csv take-5ms.csv
