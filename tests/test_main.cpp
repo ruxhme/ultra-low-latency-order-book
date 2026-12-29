@@ -13,12 +13,14 @@
 #include "hft/order_book.hpp"
 #include "hft/order_entry/ouch5.hpp"
 #include "hft/price_bitmap.hpp"
+#include "hft/sim/itch_simulator.hpp"
 #include "hft/spsc_ring.hpp"
 #include "hft/types.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1886,6 +1888,149 @@ void test_feed_to_single_instrument_mirror_integration() {
     CHECK(mirror.live_orders() == 0);
 }
 
+struct SimCapture {
+    std::string data;
+
+    SimCapture() {
+        system(0, 'O');
+        add(1, make_stock_directory(14, "AAPL"));
+        trading(2, 'T');
+        system(10, 'Q');
+        add(10, make_add(1, 14, 'B', 10, 100'000));
+        add(10, make_add(10, 14, 'S', 10, 100'200));
+    }
+
+    void add(std::uint64_t ns, std::vector<std::byte> message) {
+        put_be(message, 5, 6, ns);
+        append_binary_file_record(data, message);
+    }
+
+    void system(std::uint64_t ns, char code) {
+        auto message = make_itch_message('S', 12);
+        message[11] = static_cast<std::byte>(code);
+        add(ns, std::move(message));
+    }
+
+    void trading(std::uint64_t ns, char code) {
+        auto message = make_itch_message('H', 25);
+        put_be(message, 1, 2, 14);
+        message[19] = static_cast<std::byte>(code);
+        add(ns, std::move(message));
+    }
+
+    void finish(std::uint64_t ns) {
+        system(ns, 'M');
+        system(ns + 1U, 'C');
+    }
+};
+
+struct SimFillLog {
+    std::array<hft::sim::Fill, 8> fills{};
+    std::size_t count{};
+
+    hft::sim::FillSink sink() noexcept {
+        return {this, [](void* context, const hft::sim::Fill& fill) noexcept {
+            auto& log = *static_cast<SimFillLog*>(context);
+            if (log.count == log.fills.size()) return false;
+            log.fills[log.count++] = fill;
+            return true;
+        }};
+    }
+};
+
+hft::sim::SimulationConfig sim_config() {
+    return {.symbol = "AAPL", .feed_latency_ns = 5, .order_latency_ns = 5,
+            .quote_interval_ns = 100, .quote_size = 5, .inventory_limit = 5,
+            .maker_rebate_bps = 2, .taker_fee_bps = 3};
+}
+
+void test_simulated_fifo_and_accounting() {
+    SimCapture fixture;
+    fixture.add(20, make_add(2, 14, 'B', 6, 100'000)); // same-ns add arrives ahead
+    fixture.add(21, make_add(3, 14, 'B', 10, 100'000));
+    fixture.add(22, make_execution('E', 14, 3, 2, 1)); // ahead still positive
+    fixture.add(23, make_cancel(14, 3, 1)); // cancel behind leaves priority unchanged
+    fixture.add(24, make_cancel(14, 1, 4));
+    fixture.add(25, make_execution('E', 14, 1, 6, 2)); // trades ahead
+    fixture.add(26, make_replace(14, 2, 4, 6, 100'000)); // replacement joins behind
+    fixture.add(27, make_execution('C', 14, 4, 2, 3, 100'000, 'N'));
+    fixture.add(28, make_execution('E', 14, 3, 3, 4));
+    fixture.add(29, make_execution('E', 14, 4, 4, 5));
+    fixture.trading(30, 'H');
+    fixture.add(31, make_add(11, 14, 'S', 10, 100'200));
+    fixture.add(32, make_execution('E', 14, 11, 5, 6)); // halt cancels remaining ask
+    fixture.finish(35);
+
+    std::istringstream input(fixture.data);
+    SimFillLog log{};
+    const auto result = hft::sim::simulate_itch(input, sim_config(), log.sink());
+    CHECK(result.error == nullptr);
+    CHECK(result.replay.status == hft::feed::ItchReplayStatus::Complete);
+    CHECK(result.posted == 2 && result.cancelled == 1);
+    CHECK(result.max_shares_ahead == 16);
+    CHECK(result.shares_ahead_cancelled == 10 && result.shares_ahead_executed == 6);
+    CHECK(result.maker_fills == 2 && result.maker_shares == 5 && result.taker_fills == 0);
+    CHECK(result.inventory == 5 && result.peak_abs_inventory == 5);
+    CHECK(log.count == 2);
+    CHECK(log.fills[0].public_order_id == 3 && log.fills[0].shares == 3);
+    CHECK(log.fills[0].signal_ns == 10 && log.fills[0].arrival_ns == 20 && log.fills[0].fill_ns == 28);
+    CHECK(log.fills[1].public_order_id == 4 && log.fills[1].shares == 2);
+    CHECK(std::abs(result.gross_marked_pnl - 0.05L) < 1e-9L);
+    CHECK(std::abs(result.maker_rebates - 0.01L) < 1e-9L);
+    CHECK(std::abs(result.net_marked_pnl - 0.06L) < 1e-9L);
+}
+
+void test_simulated_latency_and_taker_fees() {
+    SimCapture fixture;
+    fixture.add(16, make_delete(14, 10));
+    fixture.add(16, make_delete(14, 1));
+    fixture.add(16, make_add(20, 14, 'S', 3, 99'900));
+    fixture.add(16, make_add(21, 14, 'B', 5, 99'800));
+    fixture.finish(40);
+    auto config = sim_config();
+    std::istringstream passive(fixture.data);
+    const auto rejected = hft::sim::simulate_itch(passive, config);
+    CHECK(rejected.error == nullptr && rejected.crossing_rejections == 1);
+    CHECK(rejected.maker_fills == 0 && rejected.taker_fills == 0);
+
+    std::istringstream crossing(fixture.data);
+    SimFillLog log{};
+    config.take_on_cross = true;
+    const auto taken = hft::sim::simulate_itch(crossing, config, log.sink());
+    CHECK(taken.error == nullptr && taken.taker_fills == 1 && taken.taker_shares == 3);
+    CHECK(log.count == 1 && !log.fills[0].maker && log.fills[0].price4 == 99'900);
+    CHECK(log.fills[0].signal_ns == 10 && log.fills[0].fill_ns == 20);
+    CHECK(std::abs(taken.taker_fees - 0.008991L) < 1e-9L);
+    CHECK(std::abs(taken.net_marked_pnl - (-0.023991L)) < 1e-9L);
+
+    std::istringstream fast(fixture.data);
+    config.feed_latency_ns = 0;
+    config.order_latency_ns = 0;
+    const auto without_latency = hft::sim::simulate_itch(fast, config);
+    CHECK(without_latency.error == nullptr && without_latency.taker_fills == 0);
+}
+
+void test_simulated_cancel_arrival() {
+    SimCapture fixture;
+    fixture.add(21, make_delete(14, 1));
+    fixture.add(22, make_add(2, 14, 'B', 10, 100'000));
+    fixture.add(40, make_add(3, 14, 'B', 10, 100'100));
+    fixture.add(47, make_execution('E', 14, 2, 2, 1));
+    fixture.add(50, make_execution('E', 14, 2, 1, 2)); // tied execution precedes the cancel
+    fixture.add(51, make_execution('E', 14, 2, 5, 3));
+    fixture.finish(70);
+
+    auto config = sim_config();
+    config.quote_interval_ns = 30;
+    std::istringstream input(fixture.data);
+    SimFillLog log{};
+    const auto result = hft::sim::simulate_itch(input, config, log.sink());
+    CHECK(result.error == nullptr);
+    CHECK(log.count == 2 && result.maker_shares == 3);
+    CHECK(log.fills[0].fill_ns == 47 && log.fills[1].fill_ns == 50);
+    CHECK(result.posted == 3 && result.cancelled == 3);
+}
+
 void run_test(std::string_view name, void (*test)()) {
     const int before = failures;
     test();
@@ -1899,6 +2044,9 @@ int main() {
     run_test("Nasdaq ITCH BinaryFILE replay and book reconstruction", test_nasdaq_itch_binaryfile_replay);
     run_test("Nasdaq ITCH compact replay preserves exact prices", test_nasdaq_itch_compact_prices);
     run_test("Nasdaq ITCH replay isolates interleaved symbol books", test_nasdaq_itch_multiple_books);
+    run_test("simulated FIFO, partial fills, halts, and rebates", test_simulated_fifo_and_accounting);
+    run_test("simulated stale quotes, post-only rejects, and taker fees", test_simulated_latency_and_taker_fees);
+    run_test("simulated cancel latency and timestamp ties", test_simulated_cancel_arrival);
     run_test("price bitmap boundaries and hierarchy", test_price_bitmap_boundaries);
     run_test("price-time priority and partial fills", test_order_book_price_time_and_partial_fills);
     run_test("cancel, replace priority, and IOC", test_order_book_cancel_replace_and_ioc);

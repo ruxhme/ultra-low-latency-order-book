@@ -28,6 +28,7 @@ add_library(hft_core
     src/net/nasdaq_ntf_client.cpp
     src/order_book.cpp
     src/order_entry/ouch5.cpp
+    src/sim/itch_simulator.cpp
     src/thread_affinity.cpp
 )
 target_include_directories(hft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

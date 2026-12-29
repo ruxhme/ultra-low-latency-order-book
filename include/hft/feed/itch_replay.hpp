@@ -41,6 +41,7 @@ struct ItchReplayObserver {
     // The message and snapshot are available only during the call.
     bool (*on_snapshot)(void*, std::uint64_t, std::span<const std::byte>,
                         const BookSnapshot&) noexcept{};
+    bool include_trading_actions{};
 };
 
 inline constexpr std::size_t no_replay_book = static_cast<std::size_t>(-1);
@@ -79,6 +80,7 @@ struct ItchReplayBooksObserver {
     // is delivered once per book, or with no_replay_book for a scan.
     bool (*on_snapshot)(void*, std::size_t, std::uint64_t, std::span<const std::byte>,
                         const BookSnapshot&) noexcept{};
+    bool include_trading_actions{};
 };
 
 // Reads the archive once and routes selected records by ITCH stock locate.

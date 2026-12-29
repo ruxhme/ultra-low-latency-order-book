@@ -282,7 +282,15 @@ bool replay_message(void* opaque, std::span<const std::byte> message) noexcept {
     if (context.by_locate.empty()) return true;
     if (inspected.message_type == 'R')
         return register_symbol(context, message, inspected.instrument_id);
-    if (inspected.kind == MarketEventKind::Administrative) return true;
+    if (inspected.kind == MarketEventKind::Administrative) {
+        if (inspected.message_type == 'H' && context.observer.include_trading_actions &&
+            context.observer.on_snapshot != nullptr) {
+            const auto slot = context.by_locate[inspected.instrument_id];
+            if (slot != 0) return observe_book(context, slot - 1U, message,
+                                               context.books[slot - 1U].snapshot());
+        }
+        return true;
+    }
     const auto slot = context.by_locate[inspected.instrument_id];
     if (slot == 0) {
         if (context.all_results && inspected.kind != MarketEventKind::Trade)
@@ -423,7 +431,8 @@ ItchReplayResult replay_itch_binary_file(std::istream& input, const ItchReplayCo
     const auto size = config.symbol.empty() ? 0U : 1U;
     static_cast<ItchReplaySessionResult&>(result) = replay_itch_books(
         input, {&config, size}, {static_cast<ItchReplayBookResult*>(&result), size},
-        {&observer, observer.on_snapshot != nullptr ? adapt_observer : nullptr});
+        {&observer, observer.on_snapshot != nullptr ? adapt_observer : nullptr,
+         observer.include_trading_actions});
     return result;
 }
 
