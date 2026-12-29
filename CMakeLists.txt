@@ -16,6 +16,7 @@ include(CTest)
 
 add_library(hft_core
     src/feed/itch.cpp
+    src/feed/itch41.cpp
     src/feed/glimpse_snapshot.cpp
     src/feed/coinbase_l2.cpp
     src/feed/binary_file.cpp
@@ -54,6 +55,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(hft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 
+add_executable(hft_itch41_replay src/itch41_replay_main.cpp)
+target_link_libraries(hft_itch41_replay PRIVATE hft_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(hft_itch41_replay PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+endif()
+
 add_executable(hft_nasdaq_ntf src/ntf_main.cpp)
 target_link_libraries(hft_nasdaq_ntf PRIVATE hft_core)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -71,6 +78,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(BUILD_TESTING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME hft_itch41_and_lobster_fixture
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_itch41.py
+                $<TARGET_FILE:hft_itch41_replay>)
+        set_tests_properties(hft_itch41_and_lobster_fixture PROPERTIES TIMEOUT 30)
+    endif()
     foreach(verifier IN ITEMS verify_lobster_depth verify_itch_session)
         add_executable(${verifier} tests/${verifier}.cpp)
         target_link_libraries(${verifier} PRIVATE hft_core)
@@ -102,7 +116,7 @@ if(HFT_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         message(FATAL_ERROR "HFT_ENABLE_SANITIZERS requires Clang or GCC")
     endif()
-    set(HFT_SANITIZER_TARGETS hft_core hft hft_nasdaq_ntf hft_book_profile)
+    set(HFT_SANITIZER_TARGETS hft_core hft hft_itch41_replay hft_nasdaq_ntf hft_book_profile)
     if(BUILD_TESTING)
         list(APPEND HFT_SANITIZER_TARGETS hft_tests verify_lobster_depth verify_itch_session)
     endif()

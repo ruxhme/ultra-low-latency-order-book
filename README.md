@@ -357,7 +357,7 @@ The public June 21, 2012 LOBSTER samples cover AAPL, MSFT and SPY from **09:30 t
 | SPY | 1,154,736 | 1,152,692 | 4,594 | 0 |
 | **Total** | **1,388,238** | **1,379,613** | **34,949** | **0** |
 
-This validates the production book's displayed-depth transitions using LOBSTER's normalized messages and published depth. The June 2012 source is from the historical ITCH 4.1 period. Same-day raw-feed parity requires an authorized copy of that capture and an ITCH 4.1 reader. Nasdaq's public samples did not provide the matching raw capture. [LOBSTER product information](https://data.lobsterdata.com/info/docs/legal/LOBSTER_productInformation.pdf) · [Nasdaq historical ITCH access](https://m.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/ITCHFTP.pdf) · [LOBSTER validation run](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52554997820)
+These results measure book reconstruction from LOBSTER's normalized messages and published depth. [LOBSTER product information](https://data.lobsterdata.com/info/docs/legal/LOBSTER_productInformation.pdf) · [LOBSTER validation run](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52554997820)
 
 The independent raw-feed check used the checksum-verified **July 30, 2019** Nasdaq ITCH 5.0 archive. A second reader decoded the wire fields independently and maintained its own reference book. It matched the production replay at each displayed order update, including occupied prices, share quantities and order counts at all ten ranks on both sides. The feed contained **282,229,684 records**. [Raw ITCH validation run](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52554110519)
 
@@ -376,6 +376,19 @@ python3 scripts/verify_lobster_samples.py --verifier build/verify_lobster_depth
 ```
 
 The sample script verifies SHA-256 pins for the six ZIP files and extracts one symbol's CSVs at a time. The downloads and temporary CSVs stay under the selected cache directory. The regular test suite also verifies that an altered L10 quantity fails the comparison.
+
+#### June 2012 raw ITCH 4.1 comparison
+
+`hft_itch41_replay` reads Nasdaq BinaryFILE records and combines the 4.1 seconds messages with each record's nanosecond offset. It reconstructs AAPL, MSFT and SPY from the start of the session in one pass, routing updates and replacements by live order reference. The comparison script streams the raw archive (including gzip input) and uses the checksum-verified public L50 message and book files as the reference. [ITCH 4.1 wire specification](https://classic.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/nqtv-itch-v4_1.pdf) · [Nasdaq BinaryFILE framing](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/binaryfile.pdf)
+
+The comparator requires a match for every published event in the three sample windows. It aligns timestamps to the nearest nanosecond and matches event type, order reference, size, Price(4) and side in feed order. Replaces appear as a delete and add, with each intermediate book checked. Hidden trades preserve displayed depth. Execute-with-price events reduce the resting limit price level. Each aligned row must match all ten bid and ask price and share pairs. Between the first and last matched row for each symbol, an unpaired raw change to L1–L10 fails the run. This comparison supports sample event types 1–5. Auction summaries and trading status records are decoded as metadata.
+
+**Same-day raw verification is pending.** Nasdaq's historical SFTP guide identifies the file as `S062112-v41.txt.gz` in the authenticated 4.1 archive. The public sample archive did not contain it. The reader and comparison passed a synthetic three-symbol fixture. The public L50 references are ready for the raw comparison and contain **91,997 AAPL**, **141,507 MSFT**, and **1,154,737 SPY** rows, including the first row for each symbol. [Nasdaq historical ITCH SFTP guide](https://nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/ITCHFTP.pdf) · [Nasdaq public archive](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/)
+
+```sh
+cmake --build build --parallel --target hft_itch41_replay
+python3 scripts/verify_lobster_itch41.py /path/to/S062112-v41.txt.gz
+```
 
 ### Queue-aware historical simulator
 
