@@ -2090,6 +2090,39 @@ void test_avellaneda_stoikov_inventory_and_ticks() {
     CHECK(!hft::research::avellaneda_stoikov(config, observation, 100'100, -1, neutral));
 }
 
+void test_symbol_extraction_and_exclusive_simulation_end() {
+    SimCapture fixture;
+    fixture.add(16, make_add(2, 14, 'B', 2, 100'000));
+    fixture.add(17, make_stock_directory(15, "OTHER"));
+    fixture.add(18, make_add(50, 15, 'B', 10, 100'100));
+    fixture.add(27, make_add(3, 14, 'B', 10, 100'000));
+    fixture.add(28, make_delete(14, 1));
+    fixture.add(29, make_delete(14, 2));
+    fixture.add(30, make_execution('E', 14, 3, 2, 1));
+    fixture.add(31, make_execution('E', 14, 3, 3, 2));
+    fixture.add(32, make_add(99, 14, 'B', 20, 100'100)); // ignored for the ending mark
+    fixture.finish(40);
+
+    std::istringstream original(fixture.data);
+    std::ostringstream binary;
+    const auto filtered = hft::feed::extract_itch_symbol(original, binary, "AAPL");
+    CHECK(filtered.status == hft::feed::ItchReplayStatus::Complete && filtered.stock_locate == 14);
+    std::istringstream compact(binary.str());
+    const auto validated = hft::feed::replay_itch_binary_file(compact, {.symbol = "AAPL", .compact_prices = true});
+    CHECK(validated.status == hft::feed::ItchReplayStatus::Complete);
+    CHECK(validated.messages + 2 == filtered.messages && validated.book_events == filtered.book_events);
+
+    std::istringstream input(binary.str());
+    auto config = sim_config();
+    config.window_start_ns = 16;
+    config.window_end_ns = 31;
+    SimFillLog log{};
+    const auto result = hft::sim::simulate_itch(input, config, log.sink());
+    CHECK(result.error == nullptr && result.replay.status == hft::feed::ItchReplayStatus::Complete);
+    CHECK(log.count == 1 && log.fills[0].signal_ns == 16 && log.fills[0].fill_ns == 30);
+    CHECK(result.maker_shares == 2 && result.mark_price4_twice == 200'200);
+}
+
 void run_test(std::string_view name, void (*test)()) {
     const int before = failures;
     test();
@@ -2108,6 +2141,7 @@ int main() {
     run_test("simulated cancel latency and timestamp ties", test_simulated_cancel_arrival);
     run_test("regular-hours BBO export and archive-aligned research quotes", test_research_bbo_export_and_policy);
     run_test("Avellaneda–Stoikov inventory skew and ticks", test_avellaneda_stoikov_inventory_and_ticks);
+    run_test("single-symbol archive integrity and exclusive simulation end", test_symbol_extraction_and_exclusive_simulation_end);
     run_test("price bitmap boundaries and hierarchy", test_price_bitmap_boundaries);
     run_test("price-time priority and partial fills", test_order_book_price_time_and_partial_fills);
     run_test("cancel, replace priority, and IOC", test_order_book_cancel_replace_and_ioc);

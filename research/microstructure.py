@@ -97,22 +97,31 @@ def state_index(bid, bid_size, ask, ask_size, tick):
     return spread_bin * IMBALANCE_BINS + imbalance_bin
 
 
-def fit_markov(origin, destination, delta):
-    """Fit the no-jump and post-jump matrices with mirrored imbalance states."""
+def markov_counts(origin, destination, delta):
+    """Accumulate mirrored transitions and rewards in a form that pools across sessions."""
     size = IMBALANCE_BINS * SPREAD_BINS
     mirror = np.arange(size).reshape(SPREAD_BINS, IMBALANCE_BINS)[:, ::-1].ravel()
     source = np.r_[origin, mirror[origin]]
     target = np.r_[destination, mirror[destination]]
     reward = np.r_[delta, -delta]
     unchanged = reward == 0
-    if unchanged.all():
-        raise ValueError("Markov fit requires observed mid-price jumps")
-
     no_jump = np.zeros((size, size))
     post_jump = np.zeros_like(no_jump)
     np.add.at(no_jump, (source[unchanged], target[unchanged]), 1)
     np.add.at(post_jump, (source[~unchanged], target[~unchanged]), 1)
     immediate = np.bincount(source, weights=reward, minlength=size)
+    return no_jump, post_jump, immediate
+
+
+def fit_markov(origin, destination, delta):
+    """Fit the no-jump and post-jump matrices with mirrored imbalance states."""
+    return solve_markov(*markov_counts(origin, destination, delta))
+
+
+def solve_markov(no_jump, post_jump, immediate):
+    if not post_jump.any():
+        raise ValueError("Markov fit requires observed mid-price jumps")
+    size = len(immediate)
 
     # A state can be used only if a fitted path to a jump exists. Paths into
     # unsupported states terminate with zero correction.
