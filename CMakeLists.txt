@@ -71,6 +71,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(BUILD_TESTING)
+    foreach(verifier IN ITEMS verify_lobster_depth verify_itch_session)
+        add_executable(${verifier} tests/${verifier}.cpp)
+        target_link_libraries(${verifier} PRIVATE hft_core)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(${verifier} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+        endif()
+    endforeach()
+    add_test(NAME hft_lobster_depth_fixture
+        COMMAND ${CMAKE_COMMAND}
+            "-DVERIFIER=$<TARGET_FILE:verify_lobster_depth>"
+            "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/lobster-depth-fixture"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/lobster_depth_fixture.cmake")
+    set_tests_properties(hft_lobster_depth_fixture PROPERTIES TIMEOUT 30)
     add_executable(hft_tests tests/test_main.cpp)
     target_link_libraries(hft_tests PRIVATE hft_core)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -91,7 +104,7 @@ if(HFT_ENABLE_SANITIZERS)
     endif()
     set(HFT_SANITIZER_TARGETS hft_core hft hft_nasdaq_ntf hft_book_profile)
     if(BUILD_TESTING)
-        list(APPEND HFT_SANITIZER_TARGETS hft_tests)
+        list(APPEND HFT_SANITIZER_TARGETS hft_tests verify_lobster_depth verify_itch_session)
     endif()
     foreach(target IN LISTS HFT_SANITIZER_TARGETS)
         target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
