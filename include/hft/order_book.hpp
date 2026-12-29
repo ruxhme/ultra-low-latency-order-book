@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory_resource>
 #include <vector>
 
 namespace hft {
@@ -64,11 +65,13 @@ struct OrderBookConfig {
 // instrument and one owning execution thread.
 class OrderBook final {
 public:
-    explicit OrderBook(OrderBookConfig config = {});
+    // An injected resource must outlive the book and any book moved from it.
+    explicit OrderBook(OrderBookConfig config = {},
+                       std::pmr::memory_resource* resource = std::pmr::get_default_resource());
     OrderBook(const OrderBook&) = delete;
     OrderBook& operator=(const OrderBook&) = delete;
     OrderBook(OrderBook&&) noexcept = default;
-    OrderBook& operator=(OrderBook&&) noexcept = default;
+    OrderBook& operator=(OrderBook&& other) noexcept;
 
     [[nodiscard]] OrderResult submit(const Command& command,
                                      ExecutionSink sink = {}) noexcept;
@@ -125,13 +128,13 @@ private:
     OrderBookConfig config_;
     std::size_t price_count_{};
     std::size_t id_map_mask_{};
-    std::vector<PriceLevel> bids_;
-    std::vector<PriceLevel> asks_;
+    std::pmr::vector<PriceLevel> bids_;
+    std::pmr::vector<PriceLevel> asks_;
     PriceBitmap bid_prices_;
     PriceBitmap ask_prices_;
-    std::vector<Order> orders_;
-    std::vector<std::uint32_t> free_orders_;
-    std::vector<IdSlot> id_map_;
+    std::pmr::vector<Order> orders_;
+    std::pmr::vector<std::uint32_t> free_orders_;
+    std::pmr::vector<IdSlot> id_map_;
     std::size_t live_orders_{};
 };
 

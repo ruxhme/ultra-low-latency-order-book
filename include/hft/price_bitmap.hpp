@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory_resource>
 #include <vector>
 
 namespace hft {
@@ -12,10 +13,12 @@ namespace hft {
 // searches skip empty spans without walking a sparse price range.
 class PriceBitmap final {
 public:
-    explicit PriceBitmap(std::size_t bit_count) : bit_count_(bit_count) {
+    explicit PriceBitmap(std::size_t bit_count,
+                         std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+        : bit_count_(bit_count) {
         std::size_t words = (bit_count + 63U) / 64U;
         while (words != 0) {
-            levels_.emplace_back(words, 0);
+            levels_.emplace_back(words, 0, resource);
             if (words == 1) break;
             words = (words + 63U) / 64U;
         }
@@ -95,7 +98,7 @@ private:
     }
 
     std::size_t bit_count_{};
-    std::vector<std::vector<std::uint64_t>> levels_;
+    std::vector<std::pmr::vector<std::uint64_t>> levels_;
 };
 
 } // namespace hft

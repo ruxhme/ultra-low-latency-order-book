@@ -2123,6 +2123,25 @@ void test_symbol_extraction_and_exclusive_simulation_end() {
     CHECK(result.maker_shares == 2 && result.mark_price4_twice == 200'200);
 }
 
+void test_book_move_adopts_profile_arena() {
+    std::array<std::byte, 8192> source_storage{};
+    std::array<std::byte, 8192> destination_storage{};
+    std::pmr::monotonic_buffer_resource source_memory(source_storage.data(), source_storage.size(),
+                                                      std::pmr::null_memory_resource());
+    std::pmr::monotonic_buffer_resource destination_memory(
+        destination_storage.data(), destination_storage.size(), std::pmr::null_memory_resource());
+    hft::OrderBook source({1, 64, 16}, &source_memory);
+    hft::OrderBook destination({1, 64, 16}, &destination_memory);
+    const hft::Command add{.order_id = 1, .quantity = 7, .price_ticks = 32};
+    CHECK(source.submit(add).status == hft::OrderStatus::Accepted);
+    destination = std::move(source);
+    destination_memory.release();
+    CHECK(destination.snapshot().best_bid.quantity == 7);
+    const hft::Command cancel{.order_id = 1, .kind = hft::CommandKind::Cancel};
+    CHECK(destination.submit(cancel).status == hft::OrderStatus::Cancelled);
+    CHECK(destination.live_orders() == 0);
+}
+
 void run_test(std::string_view name, void (*test)()) {
     const int before = failures;
     test();
@@ -2142,6 +2161,7 @@ int main() {
     run_test("regular-hours BBO export and archive-aligned research quotes", test_research_bbo_export_and_policy);
     run_test("Avellaneda–Stoikov inventory skew and ticks", test_avellaneda_stoikov_inventory_and_ticks);
     run_test("single-symbol archive integrity and exclusive simulation end", test_symbol_extraction_and_exclusive_simulation_end);
+    run_test("book move adopts the profiling arena", test_book_move_adopts_profile_arena);
     run_test("price bitmap boundaries and hierarchy", test_price_bitmap_boundaries);
     run_test("price-time priority and partial fills", test_order_book_price_time_and_partial_fills);
     run_test("cancel, replace priority, and IOC", test_order_book_cancel_replace_and_ioc);

@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace hft {
 namespace {
@@ -40,20 +42,30 @@ bool valid_tif(TimeInForce tif) noexcept {
 
 } // namespace
 
-OrderBook::OrderBook(OrderBookConfig config)
+OrderBook::OrderBook(OrderBookConfig config, std::pmr::memory_resource* resource)
     : config_(config),
       price_count_(checked_price_count(config)),
       id_map_mask_(checked_id_map_capacity(config.maximum_live_orders) - 1U),
-      bids_(price_count_),
-      asks_(price_count_),
-      bid_prices_(price_count_),
-      ask_prices_(price_count_),
-      orders_(config.maximum_live_orders),
-      free_orders_(),
-      id_map_(id_map_mask_ + 1U) {
+      bids_(price_count_, resource),
+      asks_(price_count_, resource),
+      bid_prices_(price_count_, resource),
+      ask_prices_(price_count_, resource),
+      orders_(config.maximum_live_orders, resource),
+      free_orders_(resource),
+      id_map_(id_map_mask_ + 1U, resource) {
     free_orders_.reserve(config.maximum_live_orders);
     for (std::size_t i = config.maximum_live_orders; i > 0; --i)
         free_orders_.push_back(static_cast<std::uint32_t>(i - 1U));
+}
+
+OrderBook& OrderBook::operator=(OrderBook&& other) noexcept {
+    // Move construction adopts the source resource. PMR vector move assignment
+    // across unequal resources could allocate and fail inside a snapshot handoff.
+    if (this != &other) {
+        std::destroy_at(this);
+        std::construct_at(this, std::move(other));
+    }
+    return *this;
 }
 
 OrderResult OrderBook::result(OrderStatus status, std::uint64_t executed,
