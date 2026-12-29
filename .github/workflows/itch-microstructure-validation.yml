@@ -1,0 +1,107 @@
+name: Nasdaq microstructure research validation
+on:
+  push:
+    branches: [codex/itch-microstructure-validation]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify the public Nasdaq capture
+        run: |
+          python3 - <<'PY_PARTS'
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          import subprocess
+
+          size = 3662140094
+          url = 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/07302019.NASDAQ_ITCH50.gz'
+          workers = 8
+
+          def fetch(part):
+              path = Path(f'session.gz.part{part:02}')
+              first = part * size // workers
+              last = (part + 1) * size // workers - 1
+              params = ['curl', '-fLsS', '--retry', '2', '--connect-timeout', '15',
+                        '--max-time', '420', '--range', f'{first}-{last}', '-o', str(path),
+                        '-w', '%{http_code} %{time_total}', f'{url}?archive-part={part}']
+              status, seconds = subprocess.check_output(params, text=True).split()
+              assert status == '206' and path.stat().st_size == last - first + 1
+              print(f'{path}: {path.stat().st_size} bytes in {seconds}s', flush=True)
+              return path
+
+          with ThreadPoolExecutor(max_workers=workers) as pool:
+              parts = list(pool.map(fetch, range(workers)))
+          with open('session.gz', 'wb') as whole:
+              for path in parts:
+                  with path.open('rb') as part:
+                      while block := part.read(8 * 1024 * 1024):
+                          whole.write(block)
+                  path.unlink()
+          PY_PARTS
+          test "$(wc -c < session.gz)" -eq 3662140094
+          echo 'c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a  session.gz' | sha256sum -c
+          gzip -dc session.gz > session.itch
+          test "$(wc -c < session.itch)" -eq 8661679413
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and test
+        run: |
+          sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo apt-get install -y -qq libboost-dev libssl-dev
+          python -m pip install -r research/requirements.txt
+          python -m unittest discover -s research -v
+          lscpu | sed -n '/Model name/p'
+          python --version
+          c++ --version | head -n 1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+      - name: Fit AAPL and IWM models and replay held-out quotes
+        run: |
+          for symbol in AAPL IWM; do
+            ./build/hft export-itch-bbo session.itch --symbol "$symbol" > "$symbol.csv"
+            OPENBLAS_NUM_THREADS=1 python research/microstructure.py "$symbol.csv" --output "$symbol"
+            for fair in mid signal; do
+              ./build/hft simulate-itch session.itch --symbol "$symbol" --signals "$symbol/signals.csv" \
+                --fair-value "$fair" --feed-latency-ns 10000 --order-latency-ns 10000 \
+                --quote-size 100 --inventory-limit 500 --gamma 0.001 --kappa 120 --risk-horizon-s 5 \
+                --crossing reject --maker-rebate-bps 0.2 --taker-fee-bps 0.3 --fills-csv > "$symbol/$fair.csv"
+            done
+            ./build/hft simulate-itch session.itch --symbol "$symbol" --signals "$symbol/signals.csv" \
+              --fair-value signal --fills-csv > "$symbol/repeated.csv"
+            cmp "$symbol/signal.csv" "$symbol/repeated.csv"
+          done
+      - name: Audit timing, fees, inventory and held-out window
+        run: |
+          python - <<'PY_AUDIT'
+          import csv
+          import json
+          from decimal import Decimal
+          from pathlib import Path
+
+          for symbol in ('AAPL', 'IWM'):
+              directory = Path(symbol)
+              report = json.loads((directory / 'report.json').read_text())
+              for fair in ('mid', 'signal'):
+                  count, shares, inventory = 0, 0, 0
+                  with (directory / f'{fair}.csv').open() as fills:
+                      for fill in csv.DictReader(fills):
+                          signal, arrival, when = (int(fill[k]) for k in ('signal_ns', 'arrival_ns', 'fill_ns'))
+                          assert report['test_start_ns'] <= signal < arrival < when
+                          assert arrival - signal == 20_000
+                          assert fill['liquidity'] == 'maker'
+                          size = int(fill['shares'])
+                          exact = Decimal(int(fill['price4']) * size) * Decimal('-0.2') / 100_000_000
+                          assert abs(exact - Decimal(fill['signed_fee_usd'])) < Decimal('0.000000000001')
+                          inventory += size if fill['side'] == 'buy' else -size
+                          assert inventory == int(fill['inventory']) and abs(inventory) <= 500
+                          count += 1
+                          shares += size
+                  assert count > 0, f'{symbol} {fair} produced no fills'
+                  print(f'{symbol} {fair}: audited {count} fills, {shares} shares, ending inventory {inventory}')
+          PY_AUDIT
