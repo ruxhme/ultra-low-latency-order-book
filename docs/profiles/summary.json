@@ -1,0 +1,235 @@
+{
+  "cpu": 2,
+  "latency_trials": 5,
+  "counter_trials": 3,
+  "latency_iterations": 5000000,
+  "throughput_iterations": 4000000,
+  "flame_iterations": 18000000,
+  "groups": {
+    "cpu": [
+      "cycles:u",
+      "instructions:u"
+    ],
+    "branch": [
+      "branches:u",
+      "branch-misses:u"
+    ],
+    "l1d": [
+      "L1-dcache-loads:u",
+      "L1-dcache-load-misses:u"
+    ],
+    "dtlb": [
+      "armv8_pmuv3_0/l1d_tlb/u",
+      "armv8_pmuv3_0/l1d_tlb_refill/u"
+    ],
+    "llc": [
+      "armv8_pmuv3_0/ll_cache_rd/u",
+      "armv8_pmuv3_0/ll_cache_miss_rd/u"
+    ],
+    "software": [
+      "task-clock",
+      "context-switches",
+      "cpu-migrations",
+      "page-faults"
+    ],
+    "l2d": [
+      "armv8_pmuv3_0/l2d_cache/u",
+      "armv8_pmuv3_0/l2d_cache_refill/u"
+    ]
+  },
+  "cases": [
+    {
+      "book": "slab",
+      "pages": "base",
+      "kernel_page_kib": 4,
+      "arena_rss_kib": 76124,
+      "arena_anon_huge_kib": 0,
+      "arena_hugetlb_kib": 0,
+      "commands_per_s": 12975285.805745,
+      "cancel": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 264,
+        "p99_ns": 544,
+        "p99_9_ns": 722,
+        "p99_99_ns": 3336,
+        "p99_99_min_ns": 3216,
+        "p99_99_max_ns": 3432
+      },
+      "ioc": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 68,
+        "p99_ns": 72,
+        "p99_9_ns": 116,
+        "p99_99_ns": 280,
+        "p99_99_min_ns": 252,
+        "p99_99_max_ns": 304
+      },
+      "clock_pair_p50_ns": 28.0,
+      "perf": {
+        "ipc": 1.825004343705304,
+        "branch_miss_pct": 0.9159261043813687,
+        "l1d_miss_pct": 1.0659862025394489,
+        "dtlb_refill_pct": 0.8724209308439118,
+        "llc_miss_pct": 84.6847679450795,
+        "l2d_refill_pct": 37.3091318032185,
+        "task-clock": 1537.6,
+        "context-switches": 14.0,
+        "cpu-migrations": 0.0,
+        "page-faults": 1.0
+      },
+      "flame": {
+        "event": "cycles:u",
+        "weight_unit": "weighted cycles",
+        "weight_total": 22037641887,
+        "hot_loop_weight": 22012189986
+      }
+    },
+    {
+      "book": "slab",
+      "pages": "hugetlb",
+      "kernel_page_kib": 2048,
+      "arena_rss_kib": 0,
+      "arena_anon_huge_kib": 0,
+      "arena_hugetlb_kib": 77824,
+      "commands_per_s": 13945820.522136,
+      "cancel": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 244,
+        "p99_ns": 512,
+        "p99_9_ns": 672,
+        "p99_99_ns": 2504,
+        "p99_99_min_ns": 2440,
+        "p99_99_max_ns": 2528
+      },
+      "ioc": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 68,
+        "p99_ns": 72,
+        "p99_9_ns": 116,
+        "p99_99_ns": 264,
+        "p99_99_min_ns": 256,
+        "p99_99_max_ns": 292
+      },
+      "clock_pair_p50_ns": 28.0,
+      "perf": {
+        "ipc": 1.9545673235819903,
+        "branch_miss_pct": 0.9077761812635218,
+        "l1d_miss_pct": 1.0914744117567126,
+        "dtlb_refill_pct": 0.0025937199982284343,
+        "llc_miss_pct": 83.31856824108681,
+        "l2d_refill_pct": 47.67866674905099,
+        "task-clock": 1444.03,
+        "context-switches": 15.0,
+        "cpu-migrations": 0.0,
+        "page-faults": 1.0
+      },
+      "flame": {
+        "event": "cycles:u",
+        "weight_unit": "weighted cycles",
+        "weight_total": 20874068936,
+        "hot_loop_weight": 20823118641
+      }
+    },
+    {
+      "book": "stl",
+      "pages": "base",
+      "kernel_page_kib": 4,
+      "arena_rss_kib": 87908,
+      "arena_anon_huge_kib": 0,
+      "arena_hugetlb_kib": 0,
+      "commands_per_s": 4176285.058344,
+      "cancel": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 552,
+        "p99_ns": 912,
+        "p99_9_ns": 1180,
+        "p99_99_ns": 4464,
+        "p99_99_min_ns": 4088,
+        "p99_99_max_ns": 9920
+      },
+      "ioc": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 148,
+        "p99_ns": 152,
+        "p99_9_ns": 160,
+        "p99_99_ns": 2760,
+        "p99_99_min_ns": 2736,
+        "p99_99_max_ns": 2840
+      },
+      "clock_pair_p50_ns": 28.0,
+      "perf": {
+        "ipc": 2.497245332766966,
+        "branch_miss_pct": 0.7844561290208447,
+        "l1d_miss_pct": 2.616201222177447,
+        "dtlb_refill_pct": 1.1929778149218928,
+        "llc_miss_pct": 88.48504013570516,
+        "l2d_refill_pct": 11.980189297376432,
+        "task-clock": 4819.89,
+        "context-switches": 36.0,
+        "cpu-migrations": 0.0,
+        "page-faults": 1.0
+      },
+      "flame": {
+        "event": "cycles:u",
+        "weight_unit": "weighted cycles",
+        "weight_total": 69662225387,
+        "hot_loop_weight": 69547670742
+      }
+    },
+    {
+      "book": "stl",
+      "pages": "hugetlb",
+      "kernel_page_kib": 2048,
+      "arena_rss_kib": 0,
+      "arena_anon_huge_kib": 0,
+      "arena_hugetlb_kib": 90112,
+      "commands_per_s": 4439743.637961,
+      "cancel": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 464,
+        "p99_ns": 820,
+        "p99_9_ns": 1056,
+        "p99_99_ns": 3368,
+        "p99_99_min_ns": 3184,
+        "p99_99_max_ns": 10656
+      },
+      "ioc": {
+        "samples_per_trial": 5000000,
+        "p50_ns": 148,
+        "p99_ns": 152,
+        "p99_9_ns": 160,
+        "p99_99_ns": 2104,
+        "p99_99_min_ns": 2056,
+        "p99_99_max_ns": 2840
+      },
+      "clock_pair_p50_ns": 28.0,
+      "perf": {
+        "ipc": 2.636246049781596,
+        "branch_miss_pct": 0.7822418620428179,
+        "l1d_miss_pct": 2.73095456862779,
+        "dtlb_refill_pct": 0.003554545350950106,
+        "llc_miss_pct": 91.35390160271754,
+        "l2d_refill_pct": 11.915781565675953,
+        "task-clock": 4491.23,
+        "context-switches": 32.0,
+        "cpu-migrations": 0.0,
+        "page-faults": 1.0
+      },
+      "flame": {
+        "event": "cycles:u",
+        "weight_unit": "weighted cycles",
+        "weight_total": 65584889472,
+        "hot_loop_weight": 65514788715
+      }
+    }
+  ],
+  "workflow_run": "https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52515071281",
+  "host": {
+    "architecture": "aarch64",
+    "cpu": "Arm Neoverse-V3",
+    "linux": "7.0.0-1020-azure",
+    "runner": "ubuntu-24.04-arm",
+    "compiler": "GCC 13.3.0",
+    "perf": "7.0.14"
+  }
+}

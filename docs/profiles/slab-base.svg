@@ -1,0 +1,786 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1200" height="326" onload="init(evt)" viewBox="0 0 1200 326" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1200.0" height="326.0" fill="url(#background)"  />
+<text id="title" x="600.00" y="24" >SLAB book / base / Linux perf cycles:u</text>
+<text id="details" x="10.00" y="309" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1090.00" y="24" >Search</text>
+<text id="ignorecase" x="1174.00" y="24" >ic</text>
+<text id="matched" x="1090.00" y="309" > </text>
+<g id="frames">
+<g >
+<title>hft::OrderBook::submit (25,448,337 weighted cycles, 0.12%)</title><rect x="10.0" y="165" width="1.4" height="15.0" fill="rgb(237,151,36)" rx="2" ry="2" />
+<text  x="13.00" y="175.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::IdSlot, std::pmr::polymorphic_allocator&lt;hft::OrderBook::IdSlot&gt; &gt;::operator[] (76,325,917 weighted cycles, 0.35%)</title><rect x="707.2" y="101" width="4.1" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="710.20" y="111.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::find_last (782,425,242 weighted cycles, 3.55%)</title><rect x="270.3" y="101" width="41.9" height="15.0" fill="rgb(229,110,26)" rx="2" ry="2" />
+<text  x="273.29" y="111.5" >hft..</text>
+</g>
+<g >
+<title>hft::OrderBook::hash_id (50,877,707 weighted cycles, 0.23%)</title><rect x="162.3" y="85" width="2.7" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="165.28" y="95.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::add (5,039,335,676 weighted cycles, 22.87%)</title><rect x="54.3" y="133" width="269.8" height="15.0" fill="rgb(232,128,30)" rx="2" ry="2" />
+<text  x="57.28" y="143.5" >hft::OrderBook::add</text>
+</g>
+<g >
+<title>hft::OrderBook::unlink_and_release (8,781,461,213 weighted cycles, 39.85%)</title><rect x="711.6" y="117" width="470.2" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="714.63" y="127.5" >hft::OrderBook::unlink_and_release</text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;::empty (12,725,806 weighted cycles, 0.06%)</title><rect x="311.5" y="85" width="0.7" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="314.51" y="95.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::insert_resting (833,416,675 weighted cycles, 3.78%)</title><rect x="145.3" y="117" width="44.6" height="15.0" fill="rgb(232,126,30)" rx="2" ry="2" />
+<text  x="148.25" y="127.5" >hft:..</text>
+</g>
+<g >
+<title>[libc.so.6] (22,037,641,887 weighted cycles, 100.00%)</title><rect x="10.0" y="213" width="1180.0" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="13.00" y="223.5" >[libc.so.6]</text>
+</g>
+<g >
+<title>main (22,037,641,887 weighted cycles, 100.00%)</title><rect x="10.0" y="197" width="1180.0" height="15.0" fill="rgb(243,179,42)" rx="2" ry="2" />
+<text  x="13.00" y="207.5" >main</text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::PriceLevel, std::pmr::polymorphic_allocator&lt;hft::OrderBook::PriceLevel&gt; &gt;::operator[] (19,096,540 weighted cycles, 0.09%)</title><rect x="236.9" y="101" width="1.0" height="15.0" fill="rgb(252,217,52)" rx="2" ry="2" />
+<text  x="239.91" y="111.5" ></text>
+</g>
+<g >
+<title>std::enable_if&lt;std::__or_&lt;std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned char&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned short&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned int&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned long&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned long long&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned __int128&gt; &gt;::value, int&gt;::type std::countl_zero&lt;unsigned long&gt; (12,726,381 weighted cycles, 0.06%)</title><rect x="306.4" y="69" width="0.7" height="15.0" fill="rgb(240,164,39)" rx="2" ry="2" />
+<text  x="309.40" y="79.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::result (38,176,791 weighted cycles, 0.17%)</title><rect x="190.6" y="117" width="2.0" height="15.0" fill="rgb(216,54,13)" rx="2" ry="2" />
+<text  x="193.56" y="127.5" ></text>
+</g>
+<g >
+<title>std::enable_if&lt;std::__or_&lt;std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned char&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned short&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned int&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned long&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned long long&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned __int128&gt; &gt;::value, int&gt;::type std::countl_zero&lt;unsigned long&gt; (44,535,555 weighted cycles, 0.20%)</title><rect x="308.1" y="85" width="2.4" height="15.0" fill="rgb(240,164,39)" rx="2" ry="2" />
+<text  x="311.10" y="95.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned int, std::pmr::polymorphic_allocator&lt;unsigned int&gt; &gt;::end (12,718,666 weighted cycles, 0.06%)</title><rect x="188.9" y="85" width="0.6" height="15.0" fill="rgb(209,21,5)" rx="2" ry="2" />
+<text  x="191.85" y="95.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::hash_id (31,814,746 weighted cycles, 0.14%)</title><rect x="1152.2" y="85" width="1.7" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="1155.19" y="95.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::Order, std::pmr::polymorphic_allocator&lt;hft::OrderBook::Order&gt; &gt;::operator[] (31,825,707 weighted cycles, 0.14%)</title><rect x="186.1" y="101" width="1.7" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="189.13" y="111.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::find_first (133,564,617 weighted cycles, 0.61%)</title><rect x="256.7" y="69" width="7.1" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="259.67" y="79.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::IdSlot, std::pmr::polymorphic_allocator&lt;hft::OrderBook::IdSlot&gt; &gt;::operator[] (25,443,532 weighted cycles, 0.12%)</title><rect x="165.0" y="85" width="1.4" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="168.01" y="95.5" ></text>
+</g>
+<g >
+<title>int std::__countl_zero&lt;unsigned long&gt; (12,726,381 weighted cycles, 0.06%)</title><rect x="306.4" y="53" width="0.7" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="309.40" y="63.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::find_order (7,141,837,854 weighted cycles, 32.41%)</title><rect x="328.9" y="117" width="382.4" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="331.88" y="127.5" >hft::OrderBook::find_order</text>
+</g>
+<g >
+<title>hft::OrderBook::unlink_and_release (31,818,972 weighted cycles, 0.14%)</title><rect x="1183.5" y="133" width="1.7" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="1186.53" y="143.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::find_first (260,836,902 weighted cycles, 1.18%)</title><rect x="250.9" y="85" width="13.9" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="253.88" y="95.5" ></text>
+</g>
+<g >
+<title>profile&lt;hft::OrderBook&gt; (22,037,641,887 weighted cycles, 100.00%)</title><rect x="10.0" y="181" width="1180.0" height="15.0" fill="rgb(248,199,47)" rx="2" ry="2" />
+<text  x="13.00" y="191.5" >profile&lt;hft::OrderBook&gt;</text>
+</g>
+<g >
+<title>std::vector&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;, std::allocator&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt; &gt; &gt;::size (19,095,332 weighted cycles, 0.09%)</title><rect x="264.8" y="85" width="1.1" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="267.84" y="95.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::clear (25,441,479 weighted cycles, 0.12%)</title><rect x="235.2" y="101" width="1.4" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="238.21" y="111.5" ></text>
+</g>
+<g >
+<title>int std::__countl_zero&lt;unsigned long&gt; (19,075,288 weighted cycles, 0.09%)</title><rect x="304.0" y="37" width="1.0" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="307.01" y="47.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::last (795,151,689 weighted cycles, 3.61%)</title><rect x="269.6" y="117" width="42.6" height="15.0" fill="rgb(236,145,34)" rx="2" ry="2" />
+<text  x="272.61" y="127.5" >hft:..</text>
+</g>
+<g >
+<title>hft::OrderBook::price_in_range (12,725,661 weighted cycles, 0.06%)</title><rect x="189.9" y="117" width="0.7" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="192.88" y="127.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::IdSlot, std::pmr::polymorphic_allocator&lt;hft::OrderBook::IdSlot&gt; &gt;::size (19,076,391 weighted cycles, 0.09%)</title><rect x="234.2" y="85" width="1.0" height="15.0" fill="rgb(211,27,6)" rx="2" ry="2" />
+<text  x="237.19" y="95.5" ></text>
+</g>
+<g >
+<title>hft_book_profil (22,037,641,887 weighted cycles, 100.00%)</title><rect x="10.0" y="261" width="1180.0" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="13.00" y="271.5" >hft_book_profil</text>
+</g>
+<g >
+<title>_start (22,037,641,887 weighted cycles, 100.00%)</title><rect x="10.0" y="245" width="1180.0" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="13.00" y="255.5" >_start</text>
+</g>
+<g >
+<title>hft::OrderBook::price_index (89,062,623 weighted cycles, 0.40%)</title><rect x="1154.6" y="101" width="4.7" height="15.0" fill="rgb(245,184,44)" rx="2" ry="2" />
+<text  x="1157.58" y="111.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::set (337,195,765 weighted cycles, 1.53%)</title><rect x="168.1" y="101" width="18.0" height="15.0" fill="rgb(208,15,3)" rx="2" ry="2" />
+<text  x="171.07" y="111.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::find_first (553,517,717 weighted cycles, 2.51%)</title><rect x="240.0" y="101" width="29.6" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="242.97" y="111.5" >hf..</text>
+</g>
+<g >
+<title>hft::OrderBook::price_in_range (19,087,291 weighted cycles, 0.09%)</title><rect x="167.1" y="101" width="1.0" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="170.05" y="111.5" ></text>
+</g>
+<g >
+<title>next_random (12,721,348 weighted cycles, 0.06%)</title><rect x="1186.6" y="149" width="0.7" height="15.0" fill="rgb(221,75,18)" rx="2" ry="2" />
+<text  x="1189.60" y="159.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;::size (69,978,684 weighted cycles, 0.32%)</title><rect x="265.9" y="85" width="3.7" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="268.87" y="95.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::IdSlot, std::pmr::polymorphic_allocator&lt;hft::OrderBook::IdSlot&gt; &gt;::size (12,725,439 weighted cycles, 0.06%)</title><rect x="166.4" y="85" width="0.7" height="15.0" fill="rgb(211,27,6)" rx="2" ry="2" />
+<text  x="169.37" y="95.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::find_order (419,852,242 weighted cycles, 1.91%)</title><rect x="122.8" y="117" width="22.5" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="125.77" y="127.5" >h..</text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::Order, std::pmr::polymorphic_allocator&lt;hft::OrderBook::Order&gt; &gt;::operator[] (25,455,355 weighted cycles, 0.12%)</title><rect x="1183.9" y="117" width="1.3" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="1186.87" y="127.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::clear (25,441,479 weighted cycles, 0.12%)</title><rect x="235.2" y="85" width="1.4" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="238.21" y="95.5" ></text>
+</g>
+<g >
+<title>void (anonymous namespace)::execute_trace&lt;false, hft::OrderBook&gt; (22,012,189,986 weighted cycles, 99.88%)</title><rect x="11.4" y="165" width="1178.6" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="14.36" y="175.5" >void (anonymous namespace)::execute_trace&lt;false, hft::OrderBook&gt;</text>
+</g>
+<g >
+<title>hft::PriceBitmap::set (82,706,465 weighted cycles, 0.38%)</title><rect x="181.7" y="85" width="4.4" height="15.0" fill="rgb(208,15,3)" rx="2" ry="2" />
+<text  x="184.70" y="95.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::Order, std::pmr::polymorphic_allocator&lt;hft::OrderBook::Order&gt; &gt;::operator[] (19,084,026 weighted cycles, 0.09%)</title><rect x="1159.3" y="101" width="1.1" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="1162.35" y="111.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::IdSlot, std::pmr::polymorphic_allocator&lt;hft::OrderBook::IdSlot&gt; &gt;::size (19,070,304 weighted cycles, 0.09%)</title><rect x="144.2" y="101" width="1.1" height="15.0" fill="rgb(211,27,6)" rx="2" ry="2" />
+<text  x="147.23" y="111.5" ></text>
+</g>
+<g >
+<title>__gnu_cxx::__normal_iterator&lt;unsigned long const*, std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt; &gt;::__normal_iterator (12,725,806 weighted cycles, 0.06%)</title><rect x="311.5" y="53" width="0.7" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="314.51" y="63.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::hash_id (12,722,025 weighted cycles, 0.06%)</title><rect x="706.5" y="101" width="0.7" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="709.52" y="111.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned int, std::pmr::polymorphic_allocator&lt;unsigned int&gt; &gt;::push_back (165,399,985 weighted cycles, 0.75%)</title><rect x="1173.0" y="101" width="8.8" height="15.0" fill="rgb(220,71,17)" rx="2" ry="2" />
+<text  x="1175.97" y="111.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::hash_id (82,688,727 weighted cycles, 0.38%)</title><rect x="139.8" y="101" width="4.4" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="142.80" y="111.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned int, std::pmr::polymorphic_allocator&lt;unsigned int&gt; &gt;::empty (12,718,666 weighted cycles, 0.06%)</title><rect x="188.9" y="101" width="0.6" height="15.0" fill="rgb(207,11,2)" rx="2" ry="2" />
+<text  x="191.85" y="111.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::find_last (375,284,741 weighted cycles, 1.70%)</title><rect x="288.0" y="85" width="20.1" height="15.0" fill="rgb(229,110,26)" rx="2" ry="2" />
+<text  x="291.01" y="95.5" ></text>
+</g>
+<g >
+<title>std::enable_if&lt;std::__or_&lt;std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned char&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned short&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned int&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned long&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned long long&gt;, std::is_same&lt;std::remove_cv&lt;unsigned long&gt;::type, unsigned __int128&gt; &gt;::value, int&gt;::type std::countl_zero&lt;unsigned long&gt; (19,075,288 weighted cycles, 0.09%)</title><rect x="304.0" y="53" width="1.0" height="15.0" fill="rgb(240,164,39)" rx="2" ry="2" />
+<text  x="307.01" y="63.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::insert_resting (25,435,300 weighted cycles, 0.12%)</title><rect x="1182.2" y="133" width="1.3" height="15.0" fill="rgb(232,126,30)" rx="2" ry="2" />
+<text  x="1185.17" y="143.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;, std::allocator&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt; &gt; &gt;::operator[] (19,097,429 weighted cycles, 0.09%)</title><rect x="261.4" y="53" width="1.1" height="15.0" fill="rgb(245,184,44)" rx="2" ry="2" />
+<text  x="264.44" y="63.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::cancel (19,085,198 weighted cycles, 0.09%)</title><rect x="21.2" y="149" width="1.1" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="24.24" y="159.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;::end (19,067,598 weighted cycles, 0.09%)</title><rect x="307.1" y="53" width="1.0" height="15.0" fill="rgb(254,228,54)" rx="2" ry="2" />
+<text  x="310.08" y="63.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::PriceLevel, std::pmr::polymorphic_allocator&lt;hft::OrderBook::PriceLevel&gt; &gt;::operator[] (19,056,611 weighted cycles, 0.09%)</title><rect x="187.8" y="101" width="1.1" height="15.0" fill="rgb(252,217,52)" rx="2" ry="2" />
+<text  x="190.83" y="111.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::add (44,550,596 weighted cycles, 0.20%)</title><rect x="18.9" y="149" width="2.3" height="15.0" fill="rgb(232,128,30)" rx="2" ry="2" />
+<text  x="21.86" y="159.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::hash_id (50,910,281 weighted cycles, 0.23%)</title><rect x="231.1" y="85" width="2.7" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="234.12" y="95.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;::size (12,720,396 weighted cycles, 0.06%)</title><rect x="263.1" y="53" width="0.7" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="266.14" y="63.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::Order, std::pmr::polymorphic_allocator&lt;hft::OrderBook::Order&gt; &gt;::operator[] (19,077,086 weighted cycles, 0.09%)</title><rect x="312.2" y="117" width="1.0" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="315.19" y="127.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;::size (12,729,500 weighted cycles, 0.06%)</title><rect x="264.2" y="69" width="0.6" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="267.16" y="79.5" ></text>
+</g>
+<g >
+<title>all (22,037,641,887 weighted cycles, 100%)</title><rect x="10.0" y="277" width="1180.0" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="13.00" y="287.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;, std::allocator&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt; &gt; &gt;::size (19,087,328 weighted cycles, 0.09%)</title><rect x="184.8" y="69" width="1.0" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="187.77" y="79.5" ></text>
+</g>
+<g >
+<title>__libc_start_main (22,037,641,887 weighted cycles, 100.00%)</title><rect x="10.0" y="229" width="1180.0" height="15.0" fill="rgb(236,142,34)" rx="2" ry="2" />
+<text  x="13.00" y="239.5" >__libc_start_main</text>
+</g>
+<g >
+<title>std::vector&lt;unsigned int, std::pmr::polymorphic_allocator&lt;unsigned int&gt; &gt;::push_back (38,143,168 weighted cycles, 0.17%)</title><rect x="237.9" y="101" width="2.1" height="15.0" fill="rgb(220,71,17)" rx="2" ry="2" />
+<text  x="240.93" y="111.5" ></text>
+</g>
+<g >
+<title>__gnu_cxx::__normal_iterator&lt;unsigned long const*, std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt; &gt;::__normal_iterator (19,067,598 weighted cycles, 0.09%)</title><rect x="307.1" y="37" width="1.0" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="310.08" y="47.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::find_last (146,297,216 weighted cycles, 0.66%)</title><rect x="298.6" y="69" width="7.8" height="15.0" fill="rgb(229,110,26)" rx="2" ry="2" />
+<text  x="301.57" y="79.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::find_order (19,085,198 weighted cycles, 0.09%)</title><rect x="21.2" y="133" width="1.1" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="24.24" y="143.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::hash_id (19,085,198 weighted cycles, 0.09%)</title><rect x="21.2" y="117" width="1.1" height="15.0" fill="rgb(250,208,49)" rx="2" ry="2" />
+<text  x="24.24" y="127.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::first (553,517,717 weighted cycles, 2.51%)</title><rect x="240.0" y="117" width="29.6" height="15.0" fill="rgb(237,148,35)" rx="2" ry="2" />
+<text  x="242.97" y="127.5" >hf..</text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;::end (12,725,806 weighted cycles, 0.06%)</title><rect x="311.5" y="69" width="0.7" height="15.0" fill="rgb(254,228,54)" rx="2" ry="2" />
+<text  x="314.51" y="79.5" ></text>
+</g>
+<g >
+<title>hft::PriceBitmap::find_first (25,431,200 weighted cycles, 0.12%)</title><rect x="1185.2" y="133" width="1.4" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="1188.23" y="143.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::erase_id (578,873,478 weighted cycles, 2.63%)</title><rect x="204.2" y="101" width="31.0" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="207.21" y="111.5" >hf..</text>
+</g>
+<g >
+<title>int std::__countl_zero&lt;unsigned long&gt; (44,535,555 weighted cycles, 0.20%)</title><rect x="308.1" y="69" width="2.4" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="311.10" y="79.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::erase_id (783,841,783 weighted cycles, 3.56%)</title><rect x="1112.6" y="101" width="42.0" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="1115.61" y="111.5" >hft..</text>
+</g>
+<g >
+<title>std::vector&lt;hft::OrderBook::PriceLevel, std::pmr::polymorphic_allocator&lt;hft::OrderBook::PriceLevel&gt; &gt;::operator[] (235,391,127 weighted cycles, 1.07%)</title><rect x="1160.4" y="101" width="12.6" height="15.0" fill="rgb(252,217,52)" rx="2" ry="2" />
+<text  x="1163.37" y="111.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;::empty (19,067,598 weighted cycles, 0.09%)</title><rect x="307.1" y="69" width="1.0" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="310.08" y="79.5" ></text>
+</g>
+<g >
+<title>unsigned long const&amp; std::min&lt;unsigned long&gt; (203,550,242 weighted cycles, 0.92%)</title><rect x="313.2" y="117" width="10.9" height="15.0" fill="rgb(207,13,3)" rx="2" ry="2" />
+<text  x="316.21" y="127.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::insert_id (178,119,855 weighted cycles, 0.81%)</title><rect x="157.5" y="101" width="9.6" height="15.0" fill="rgb(243,177,42)" rx="2" ry="2" />
+<text  x="160.52" y="111.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::submit (21,745,043,641 weighted cycles, 98.67%)</title><rect x="22.3" y="149" width="1164.3" height="15.0" fill="rgb(237,151,36)" rx="2" ry="2" />
+<text  x="25.26" y="159.5" >hft::OrderBook::submit</text>
+</g>
+<g >
+<title>passive_order (50,864,567 weighted cycles, 0.23%)</title><rect x="1187.3" y="149" width="2.7" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="1190.28" y="159.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt;, std::allocator&lt;std::vector&lt;unsigned long, std::pmr::polymorphic_allocator&lt;unsigned long&gt; &gt; &gt; &gt;::size (19,081,102 weighted cycles, 0.09%)</title><rect x="310.5" y="85" width="1.0" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="313.49" y="95.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::cancel (16,025,074,377 weighted cycles, 72.72%)</title><rect x="324.1" y="133" width="858.1" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="327.11" y="143.5" >hft::OrderBook::cancel</text>
+</g>
+<g >
+<title>__gnu_cxx::__normal_iterator&lt;unsigned int const*, std::vector&lt;unsigned int, std::pmr::polymorphic_allocator&lt;unsigned int&gt; &gt; &gt;::__normal_iterator (12,718,666 weighted cycles, 0.06%)</title><rect x="188.9" y="69" width="0.6" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="191.85" y="79.5" ></text>
+</g>
+<g >
+<title>hft::ExecutionSink::emit (337,207,013 weighted cycles, 1.53%)</title><rect x="104.7" y="117" width="18.1" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="107.71" y="127.5" ></text>
+</g>
+<g >
+<title>hft::OrderBook::unlink_and_release (884,740,503 weighted cycles, 4.01%)</title><rect x="192.6" y="117" width="47.4" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="195.60" y="127.5" >hft:..</text>
+</g>
+</g>
+</svg>

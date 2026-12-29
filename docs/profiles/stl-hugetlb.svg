@@ -1,0 +1,1158 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1200" height="486" onload="init(evt)" viewBox="0 0 1200 486" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1200.0" height="486.0" fill="url(#background)"  />
+<text id="title" x="600.00" y="24" >STL book / hugetlb / Linux perf cycles:u</text>
+<text id="details" x="10.00" y="469" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1090.00" y="24" >Search</text>
+<text id="ignorecase" x="1174.00" y="24" >ic</text>
+<text id="matched" x="1090.00" y="469" > </text>
+<g id="frames">
+<g >
+<title>[libstdc++.so.6.0.33] (89,231,310 weighted cycles, 0.14%)</title><rect x="83.5" y="117" width="1.6" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="86.47" y="127.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::_Rb_tree_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt; &gt;::deallocate (471,492,048 weighted cycles, 0.72%)</title><rect x="76.6" y="197" width="8.5" height="15.0" fill="rgb(254,226,54)" rx="2" ry="2" />
+<text  x="79.60" y="207.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::_Rb_tree_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt; &gt;::allocate (522,386,798 weighted cycles, 0.80%)</title><rect x="1030.1" y="197" width="9.4" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="1033.07" y="207.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::__detail::_Node_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false, false&gt;, bool&gt; std::unordered_map&lt;unsigned long, hft::bench::StlBook::Location, std::hash&lt;unsigned long&gt;, std::equal_to&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt; &gt;::emplace&lt;unsigned long const&amp;, hft::bench::StlBook::Location&gt; (26,994,334 weighted cycles, 0.04%)</title><rect x="1123.4" y="293" width="0.5" height="15.0" fill="rgb(206,8,2)" rx="2" ry="2" />
+<text  x="1126.38" y="303.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;::pair&lt;unsigned long const&amp;, 0ul, hft::bench::StlBook::Location&amp;&amp;, 0ul&gt; (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="37" width="0.7" height="15.0" fill="rgb(242,174,41)" rx="2" ry="2" />
+<text  x="317.95" y="47.5" ></text>
+</g>
+<g >
+<title>hft::bench::StlBook::result (12,750,613,333 weighted cycles, 19.44%)</title><rect x="86.7" y="293" width="229.4" height="15.0" fill="rgb(208,16,3)" rx="2" ry="2" />
+<text  x="89.68" y="303.5" >hft::bench::StlBook::result</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (95,545,145 weighted cycles, 0.15%)</title><rect x="1186.4" y="261" width="1.8" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1189.45" y="271.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::_List_base&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_get_node (324,897,965 weighted cycles, 0.50%)</title><rect x="819.8" y="245" width="5.8" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="822.76" y="255.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_erase (1,962,135,376 weighted cycles, 2.99%)</title><rect x="781.8" y="277" width="35.3" height="15.0" fill="rgb(220,71,17)" rx="2" ry="2" />
+<text  x="784.82" y="287.5" >st..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (331,253,260 weighted cycles, 0.51%)</title><rect x="429.5" y="165" width="5.9" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="432.45" y="175.5" ></text>
+</g>
+<g >
+<title>main (65,584,889,472 weighted cycles, 100.00%)</title><rect x="10.0" y="357" width="1180.0" height="15.0" fill="rgb(243,179,42)" rx="2" ry="2" />
+<text  x="13.00" y="367.5" >main</text>
+</g>
+<g >
+<title>std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; std::map&lt;unsigned long, hft::bench::StlBook::PriceLevel, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::emplace_hint&lt;std::piecewise_construct_t const&amp;, std::tuple&lt;unsigned long const&amp;&gt;, std::tuple&lt;std::pmr::unsynchronized_pool_resource*&amp;&amp;&gt; &gt; (819,832,711 weighted cycles, 1.25%)</title><rect x="1029.2" y="277" width="14.7" height="15.0" fill="rgb(221,76,18)" rx="2" ry="2" />
+<text  x="1032.19" y="287.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_alloc&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::_M_deallocate_node_ptr (1,656,305,610 weighted cycles, 2.53%)</title><rect x="783.8" y="245" width="29.8" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="786.77" y="255.5" >st..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (490,543,815 weighted cycles, 0.75%)</title><rect x="1030.6" y="133" width="8.9" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1033.65" y="143.5" ></text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_deallocate (133,809,815 weighted cycles, 0.20%)</title><rect x="436.2" y="261" width="2.4" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="439.21" y="271.5" ></text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_deallocate (146,564,654 weighted cycles, 0.22%)</title><rect x="82.4" y="149" width="2.7" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="85.44" y="159.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_insert_unique_node (834,515,730 weighted cycles, 1.27%)</title><rect x="97.0" y="229" width="15.0" height="15.0" fill="rgb(225,92,22)" rx="2" ry="2" />
+<text  x="100.00" y="239.5" ></text>
+</g>
+<g >
+<title>std::pmr::memory_resource::deallocate (465,121,852 weighted cycles, 0.71%)</title><rect x="76.7" y="165" width="8.4" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="79.71" y="175.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_erase_aux (579,737,213 weighted cycles, 0.88%)</title><rect x="76.0" y="245" width="10.5" height="15.0" fill="rgb(239,159,38)" rx="2" ry="2" />
+<text  x="79.02" y="255.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_erase (2,739,534,897 weighted cycles, 4.18%)</title><rect x="1138.9" y="293" width="49.3" height="15.0" fill="rgb(220,71,17)" rx="2" ry="2" />
+<text  x="1141.88" y="303.5" >std:..</text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::__detail::_Select1st, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (133,791,878 weighted cycles, 0.20%)</title><rect x="108.5" y="181" width="2.4" height="15.0" fill="rgb(217,55,13)" rx="2" ry="2" />
+<text  x="111.46" y="191.5" ></text>
+</g>
+<g >
+<title>std::unordered_map&lt;unsigned long, hft::bench::StlBook::Location, std::hash&lt;unsigned long&gt;, std::equal_to&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt; &gt;::contains (229,360,004 weighted cycles, 0.35%)</title><rect x="1123.9" y="293" width="4.1" height="15.0" fill="rgb(222,79,18)" rx="2" ry="2" />
+<text  x="1126.86" y="303.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_lower_bound (4,402,119,092 weighted cycles, 6.71%)</title><rect x="1044.2" y="245" width="79.2" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="1047.17" y="255.5" >std::_Rb_..</text>
+</g>
+<g >
+<title>std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::erase (2,025,831,004 weighted cycles, 3.09%)</title><rect x="39.6" y="277" width="36.4" height="15.0" fill="rgb(206,7,1)" rx="2" ry="2" />
+<text  x="42.58" y="287.5" >std..</text>
+</g>
+<g >
+<title>std::__invoke_result&lt;std::uninitialized_construct_using_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt;, unsigned long const&amp;, hft::bench::StlBook::Location&gt; (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="117" width="0.7" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="317.95" y="127.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::_List_base&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_put_node (363,090,222 weighted cycles, 0.55%)</title><rect x="428.9" y="229" width="6.5" height="15.0" fill="rgb(248,200,48)" rx="2" ry="2" />
+<text  x="431.88" y="239.5" ></text>
+</g>
+<g >
+<title>decltype  (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="69" width="0.7" height="15.0" fill="rgb(214,42,10)" rx="2" ry="2" />
+<text  x="317.95" y="79.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (1,968,653,894 weighted cycles, 3.00%)</title><rect x="1139.7" y="245" width="35.4" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="1142.68" y="255.5" >std..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_remove_bucket_begin (133,791,893 weighted cycles, 0.20%)</title><rect x="1175.1" y="277" width="2.4" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1178.10" y="287.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_alloc&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::_M_deallocate_node (452,364,757 weighted cycles, 0.69%)</title><rect x="1177.5" y="277" width="8.1" height="15.0" fill="rgb(216,52,12)" rx="2" ry="2" />
+<text  x="1180.51" y="287.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::__detail::_Node_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false, false&gt;, bool&gt; std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_emplace&lt;unsigned long const&amp;, hft::bench::StlBook::Location&gt; (50,986,028 weighted cycles, 0.08%)</title><rect x="1188.7" y="309" width="1.0" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="1191.74" y="319.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; std::prev&lt;std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt; (82,849,821 weighted cycles, 0.13%)</title><rect x="817.7" y="293" width="1.5" height="15.0" fill="rgb(240,165,39)" rx="2" ry="2" />
+<text  x="820.69" y="303.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (38,198,746 weighted cycles, 0.06%)</title><rect x="331.7" y="261" width="0.7" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="334.68" y="271.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_Auto_node::_M_insert (203,836,346 weighted cycles, 0.31%)</title><rect x="1039.7" y="245" width="3.7" height="15.0" fill="rgb(206,8,2)" rx="2" ry="2" />
+<text  x="1042.70" y="255.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_insert_node (203,836,346 weighted cycles, 0.31%)</title><rect x="1039.7" y="229" width="3.7" height="15.0" fill="rgb(212,32,7)" rx="2" ry="2" />
+<text  x="1042.70" y="239.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;::pair&lt;unsigned long const&amp;, hft::bench::StlBook::Location&amp;&amp;&gt; (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="53" width="0.7" height="15.0" fill="rgb(251,215,51)" rx="2" ry="2" />
+<text  x="317.95" y="63.5" ></text>
+</g>
+<g >
+<title>void std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;::construct&lt;hft::bench::StlBook::Order, hft::bench::StlBook::Order&gt; (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="229" width="197.2" height="15.0" fill="rgb(229,112,26)" rx="2" ry="2" />
+<text  x="828.60" y="239.5" >void std::pmr::polymorphi..</text>
+</g>
+<g >
+<title>[libc.so.6] (65,584,889,472 weighted cycles, 100.00%)</title><rect x="10.0" y="373" width="1180.0" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="13.00" y="383.5" >[libc.so.6]</text>
+</g>
+<g >
+<title>std::map&lt;unsigned long, hft::bench::StlBook::PriceLevel, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::erase[abi:cxx11] (579,737,213 weighted cycles, 0.88%)</title><rect x="76.0" y="277" width="10.5" height="15.0" fill="rgb(225,92,22)" rx="2" ry="2" />
+<text  x="79.02" y="287.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::empty (579,879,088 weighted cycles, 0.88%)</title><rect x="29.1" y="277" width="10.5" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="32.14" y="287.5" ></text>
+</g>
+<g >
+<title>std::__detail::_List_node_base::_M_unhook (44,579,137 weighted cycles, 0.07%)</title><rect x="435.4" y="229" width="0.8" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="438.41" y="239.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::erase[abi:cxx11] (579,737,213 weighted cycles, 0.88%)</title><rect x="76.0" y="261" width="10.5" height="15.0" fill="rgb(211,30,7)" rx="2" ry="2" />
+<text  x="79.02" y="271.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (127,411,606 weighted cycles, 0.19%)</title><rect x="1037.2" y="117" width="2.3" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1040.18" y="127.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (305,817,988 weighted cycles, 0.47%)</title><rect x="76.8" y="149" width="5.5" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="79.83" y="159.5" ></text>
+</g>
+<g >
+<title>passive_order (63,698,309 weighted cycles, 0.10%)</title><rect x="1137.5" y="309" width="1.1" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="1140.50" y="319.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::_List_base&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_put_node (1,898,407,869 weighted cycles, 2.89%)</title><rect x="40.6" y="245" width="34.2" height="15.0" fill="rgb(248,200,48)" rx="2" ry="2" />
+<text  x="43.61" y="255.5" >st..</text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;::allocate (324,897,965 weighted cycles, 0.50%)</title><rect x="819.8" y="213" width="5.8" height="15.0" fill="rgb(206,7,1)" rx="2" ry="2" />
+<text  x="822.76" y="223.5" ></text>
+</g>
+<g >
+<title>std::pmr::memory_resource::allocate (11,259,988,223 weighted cycles, 17.17%)</title><rect x="112.4" y="165" width="202.5" height="15.0" fill="rgb(213,40,9)" rx="2" ry="2" />
+<text  x="115.36" y="175.5" >std::pmr::memory_resource:..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (1,554,371,373 weighted cycles, 2.37%)</title><rect x="46.2" y="181" width="28.0" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="49.22" y="191.5" >[..</text>
+</g>
+<g >
+<title>void std::__advance&lt;std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, long&gt; (82,849,821 weighted cycles, 0.13%)</title><rect x="817.7" y="245" width="1.5" height="15.0" fill="rgb(225,92,22)" rx="2" ry="2" />
+<text  x="820.69" y="255.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::__detail::_Node_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false, false&gt;, bool&gt; std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_emplace&lt;unsigned long const&amp;, hft::bench::StlBook::Location&gt; (12,674,179,960 weighted cycles, 19.32%)</title><rect x="87.7" y="245" width="228.0" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="90.72" y="255.5" >std::pair&lt;std::__detail::_Node..</text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::deallocate (452,364,757 weighted cycles, 0.69%)</title><rect x="1177.5" y="245" width="8.1" height="15.0" fill="rgb(224,91,21)" rx="2" ry="2" />
+<text  x="1180.51" y="255.5" ></text>
+</g>
+<g >
+<title>[unknown] (38,213,979 weighted cycles, 0.06%)</title><rect x="12.5" y="309" width="0.7" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="15.52" y="319.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (133,791,878 weighted cycles, 0.20%)</title><rect x="108.5" y="165" width="2.4" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="111.46" y="175.5" ></text>
+</g>
+<g >
+<title>auto std::uninitialized_construct_using_allocator&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;, hft::bench::StlBook::Order&gt; (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="133" width="197.2" height="15.0" fill="rgb(252,220,52)" rx="2" ry="2" />
+<text  x="828.60" y="143.5" >auto std::uninitialized_c..</text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::lower_bound (4,414,857,244 weighted cycles, 6.73%)</title><rect x="1043.9" y="261" width="79.5" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="1046.94" y="271.5" >std::_Rb_..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (445,995,603 weighted cycles, 0.68%)</title><rect x="1177.6" y="197" width="8.0" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1180.62" y="207.5" ></text>
+</g>
+<g >
+<title>std::map&lt;unsigned long, hft::bench::StlBook::PriceLevel, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::lower_bound (4,414,857,244 weighted cycles, 6.73%)</title><rect x="1043.9" y="277" width="79.5" height="15.0" fill="rgb(211,30,7)" rx="2" ry="2" />
+<text  x="1046.94" y="287.5" >std::map&lt;..</text>
+</g>
+<g >
+<title>hft::bench::StlBook::reduce (3,331,979,754 weighted cycles, 5.08%)</title><rect x="26.7" y="293" width="60.0" height="15.0" fill="rgb(210,25,6)" rx="2" ry="2" />
+<text  x="29.73" y="303.5" >hft::b..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_insert_bucket_begin (694,349,855 weighted cycles, 1.06%)</title><rect x="98.4" y="213" width="12.5" height="15.0" fill="rgb(222,82,19)" rx="2" ry="2" />
+<text  x="101.37" y="223.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt; &gt;::deallocate (1,898,407,869 weighted cycles, 2.89%)</title><rect x="40.6" y="229" width="34.2" height="15.0" fill="rgb(221,74,17)" rx="2" ry="2" />
+<text  x="43.61" y="239.5" >st..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (343,978,734 weighted cycles, 0.52%)</title><rect x="90.8" y="213" width="6.2" height="15.0" fill="rgb(233,132,31)" rx="2" ry="2" />
+<text  x="93.81" y="223.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_remove_bucket_begin (133,791,893 weighted cycles, 0.20%)</title><rect x="1175.1" y="261" width="2.4" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1178.10" y="271.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (407,876,829 weighted cycles, 0.62%)</title><rect x="32.2" y="229" width="7.4" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="35.24" y="239.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, bool&gt; std::map&lt;unsigned long, hft::bench::StlBook::PriceLevel, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::try_emplace&lt;std::pmr::unsynchronized_pool_resource*&gt; (5,438,614,916 weighted cycles, 8.29%)</title><rect x="1025.5" y="293" width="97.9" height="15.0" fill="rgb(232,125,30)" rx="2" ry="2" />
+<text  x="1028.52" y="303.5" >std::pair&lt;s..</text>
+</g>
+<g >
+<title>decltype  (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="117" width="197.2" height="15.0" fill="rgb(214,42,10)" rx="2" ry="2" />
+<text  x="828.60" y="127.5" >decltype </text>
+</g>
+<g >
+<title>std::_Rb_tree_insert_and_rebalance (171,979,958 weighted cycles, 0.26%)</title><rect x="1040.3" y="213" width="3.1" height="15.0" fill="rgb(225,94,22)" rx="2" ry="2" />
+<text  x="1043.28" y="223.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (535,118,093 weighted cycles, 0.82%)</title><rect x="305.3" y="117" width="9.6" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="308.32" y="127.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (159,274,539 weighted cycles, 0.24%)</title><rect x="814.3" y="245" width="2.8" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="817.25" y="255.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (10,818,729,107 weighted cycles, 16.50%)</title><rect x="828.1" y="85" width="194.7" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="831.12" y="95.5" >[libstdc++.so.6.0.33]</text>
+</g>
+<g >
+<title>std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_erase (5,765,515,119 weighted cycles, 8.79%)</title><rect x="332.5" y="245" width="103.7" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="335.48" y="255.5" >std::__cxx11..</text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_deallocate (554,403,617 weighted cycles, 0.85%)</title><rect x="29.6" y="261" width="10.0" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="32.60" y="271.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_get_previous_node (31,874,793 weighted cycles, 0.05%)</title><rect x="817.1" y="277" width="0.6" height="15.0" fill="rgb(242,170,40)" rx="2" ry="2" />
+<text  x="820.12" y="287.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::erase (2,777,740,046 weighted cycles, 4.24%)</title><rect x="1138.6" y="309" width="50.0" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="1141.65" y="319.5" >std::..</text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_drop_node (484,213,877 weighted cycles, 0.74%)</title><rect x="76.4" y="229" width="8.7" height="15.0" fill="rgb(209,18,4)" rx="2" ry="2" />
+<text  x="79.37" y="239.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::_List_base&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_dec_size (44,606,296 weighted cycles, 0.07%)</title><rect x="39.8" y="245" width="0.8" height="15.0" fill="rgb(253,223,53)" rx="2" ry="2" />
+<text  x="42.80" y="255.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::_List_base&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_dec_size (5,338,729,918 weighted cycles, 8.14%)</title><rect x="332.8" y="229" width="96.1" height="15.0" fill="rgb(253,223,53)" rx="2" ry="2" />
+<text  x="335.83" y="239.5" >std::__cxx1..</text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_allocate (11,094,376,326 weighted cycles, 16.92%)</title><rect x="115.3" y="149" width="199.6" height="15.0" fill="rgb(222,78,18)" rx="2" ry="2" />
+<text  x="118.34" y="159.5" >std::pmr::unsynchronized_p..</text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_alloc&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::_M_deallocate_node (1,656,305,610 weighted cycles, 2.53%)</title><rect x="783.8" y="261" width="29.8" height="15.0" fill="rgb(216,52,12)" rx="2" ry="2" />
+<text  x="786.77" y="271.5" >st..</text>
+</g>
+<g >
+<title>hft::bench::StlBook::Order* std::uninitialized_construct_using_allocator&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;, hft::bench::StlBook::Order&gt; (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="213" width="197.2" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="828.60" y="223.5" >hft::bench::StlBook::Orde..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (31,846,865 weighted cycles, 0.05%)</title><rect x="781.2" y="277" width="0.6" height="15.0" fill="rgb(233,132,31)" rx="2" ry="2" />
+<text  x="784.24" y="287.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_S_right (2,853,963,013 weighted cycles, 4.35%)</title><rect x="1072.0" y="229" width="51.4" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="1075.03" y="239.5" >std::..</text>
+</g>
+<g >
+<title>void std::__advance&lt;std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, long&gt; (82,849,821 weighted cycles, 0.13%)</title><rect x="817.7" y="261" width="1.5" height="15.0" fill="rgb(225,92,22)" rx="2" ry="2" />
+<text  x="820.69" y="271.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_alloc&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::_M_deallocate_node_ptr (452,364,757 weighted cycles, 0.69%)</title><rect x="1177.5" y="261" width="8.1" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="1180.51" y="271.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::erase (5,765,515,119 weighted cycles, 8.79%)</title><rect x="332.5" y="261" width="103.7" height="15.0" fill="rgb(206,7,1)" rx="2" ry="2" />
+<text  x="335.48" y="271.5" >std::__cxx11..</text>
+</g>
+<g >
+<title>std::__detail::_Prime_rehash_policy::_M_need_rehash (63,712,636 weighted cycles, 0.10%)</title><rect x="110.9" y="213" width="1.1" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="113.87" y="223.5" ></text>
+</g>
+<g >
+<title>void std::advance&lt;std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, long&gt; (82,849,821 weighted cycles, 0.13%)</title><rect x="817.7" y="277" width="1.5" height="15.0" fill="rgb(252,218,52)" rx="2" ry="2" />
+<text  x="820.69" y="287.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt; &gt;::allocate (324,897,965 weighted cycles, 0.50%)</title><rect x="819.8" y="229" width="5.8" height="15.0" fill="rgb(219,67,16)" rx="2" ry="2" />
+<text  x="822.76" y="239.5" ></text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;::deallocate (1,898,407,869 weighted cycles, 2.89%)</title><rect x="40.6" y="213" width="34.2" height="15.0" fill="rgb(208,14,3)" rx="2" ry="2" />
+<text  x="43.61" y="223.5" >st..</text>
+</g>
+<g >
+<title>std::__detail::_List_node_base::_M_hook (101,931,921 weighted cycles, 0.16%)</title><rect x="1023.3" y="261" width="1.9" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="1026.35" y="271.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::__detail::_Select1st, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (25,479,339 weighted cycles, 0.04%)</title><rect x="781.4" y="261" width="0.4" height="15.0" fill="rgb(217,55,13)" rx="2" ry="2" />
+<text  x="784.36" y="271.5" ></text>
+</g>
+<g >
+<title>void (anonymous namespace)::execute_trace&lt;false, hft::bench::StlBook&gt; (65,514,788,715 weighted cycles, 99.89%)</title><rect x="11.3" y="325" width="1178.7" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="14.26" y="335.5" >void (anonymous namespace)::execute_trace&lt;false, hft::bench::StlBook&gt;</text>
+</g>
+<g >
+<title>std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_emplace_hint_unique&lt;std::piecewise_construct_t const&amp;, std::tuple&lt;unsigned long const&amp;&gt;, std::tuple&lt;std::pmr::unsynchronized_pool_resource*&amp;&amp;&gt; &gt; (807,084,416 weighted cycles, 1.23%)</title><rect x="1029.2" y="261" width="14.5" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="1032.19" y="271.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::deallocate (1,656,305,610 weighted cycles, 2.53%)</title><rect x="783.8" y="229" width="29.8" height="15.0" fill="rgb(224,91,21)" rx="2" ry="2" />
+<text  x="786.77" y="239.5" >st..</text>
+</g>
+<g >
+<title>void std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt;::construct&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, unsigned long const&amp;, hft::bench::StlBook::Location&gt; (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="181" width="0.7" height="15.0" fill="rgb(218,64,15)" rx="2" ry="2" />
+<text  x="317.95" y="191.5" ></text>
+</g>
+<g >
+<title>hft::bench::StlBook::reduce (6,606,459,566 weighted cycles, 10.07%)</title><rect x="320.0" y="277" width="118.9" height="15.0" fill="rgb(210,25,6)" rx="2" ry="2" />
+<text  x="322.99" y="287.5" >hft::bench::St..</text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_allocate (509,639,457 weighted cycles, 0.78%)</title><rect x="1030.3" y="149" width="9.2" height="15.0" fill="rgb(222,78,18)" rx="2" ry="2" />
+<text  x="1033.30" y="159.5" ></text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_deallocate (197,513,553 weighted cycles, 0.30%)</title><rect x="813.6" y="261" width="3.5" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="816.57" y="271.5" ></text>
+</g>
+<g >
+<title>all (65,584,889,472 weighted cycles, 100%)</title><rect x="10.0" y="437" width="1180.0" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="13.00" y="447.5" ></text>
+</g>
+<g >
+<title>hft_book_profil (65,584,889,472 weighted cycles, 100.00%)</title><rect x="10.0" y="421" width="1180.0" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="13.00" y="431.5" >hft_book_profil</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_remove_bucket_begin (38,227,239 weighted cycles, 0.06%)</title><rect x="783.1" y="245" width="0.7" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="786.08" y="255.5" ></text>
+</g>
+<g >
+<title>decltype (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="197" width="197.2" height="15.0" fill="rgb(220,73,17)" rx="2" ry="2" />
+<text  x="828.60" y="207.5" >decltype</text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt; &gt;::deallocate (363,090,222 weighted cycles, 0.55%)</title><rect x="428.9" y="213" width="6.5" height="15.0" fill="rgb(221,74,17)" rx="2" ry="2" />
+<text  x="431.88" y="223.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (25,481,960 weighted cycles, 0.04%)</title><rect x="782.6" y="229" width="0.5" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="785.62" y="239.5" ></text>
+</g>
+<g >
+<title>hft::bench::StlBook::submit (25,846,926,977 weighted cycles, 39.41%)</title><rect x="316.1" y="293" width="465.0" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="319.09" y="303.5" >hft::bench::StlBook::submit</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (114,689,306 weighted cycles, 0.17%)</title><rect x="436.6" y="245" width="2.0" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="439.56" y="255.5" ></text>
+</g>
+<g >
+<title>decltype (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="149" width="0.7" height="15.0" fill="rgb(220,73,17)" rx="2" ry="2" />
+<text  x="317.95" y="159.5" ></text>
+</g>
+<g >
+<title>_ZSt13__invoke_implIPSt4pairIKmN3hft5bench7StlBook8LocationEEZSt39uninitialized_construct_using_allocatorIS6_NSt3pmr21polymorphic_allocatorINSt8__detail10_Hash_nodeIS6_Lb0EEEEEJRS1_S5_EEPT_SH_RKT0_DpOT1_EUlDpOT_E_JSt21piecewise_construct_tSt5tupleIJSF_EEST_IJOS5_EEEESG_St14__invoke_otherOSI_SN_ (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="101" width="0.7" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="317.95" y="111.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (25,479,339 weighted cycles, 0.04%)</title><rect x="781.4" y="245" width="0.4" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="784.36" y="255.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::__detail::_Node_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false, false&gt;, bool&gt; std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::emplace&lt;unsigned long const&amp;, hft::bench::StlBook::Location&gt; (26,994,334 weighted cycles, 0.04%)</title><rect x="1123.4" y="277" width="0.5" height="15.0" fill="rgb(215,50,12)" rx="2" ry="2" />
+<text  x="1126.38" y="287.5" ></text>
+</g>
+<g >
+<title>std::pmr::memory_resource::deallocate (1,649,931,965 weighted cycles, 2.52%)</title><rect x="783.9" y="197" width="29.7" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="786.88" y="207.5" >st..</text>
+</g>
+<g >
+<title>profile&lt;hft::bench::StlBook&gt; (65,584,889,472 weighted cycles, 100.00%)</title><rect x="10.0" y="341" width="1180.0" height="15.0" fill="rgb(240,161,38)" rx="2" ry="2" />
+<text  x="13.00" y="351.5" >profile&lt;hft::bench::StlBook&gt;</text>
+</g>
+<g >
+<title>std::unordered_map&lt;unsigned long, hft::bench::StlBook::Location, std::hash&lt;unsigned long&gt;, std::equal_to&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt; &gt;::find (19,017,530,414 weighted cycles, 29.00%)</title><rect x="439.0" y="277" width="342.1" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="441.97" y="287.5" >std::unordered_map&lt;unsigned long, hft::bench::..</text>
+</g>
+<g >
+<title>std::__cxx11::_List_base&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_inc_size (31,853,914 weighted cycles, 0.05%)</title><rect x="1022.8" y="261" width="0.5" height="15.0" fill="rgb(213,37,9)" rx="2" ry="2" />
+<text  x="1025.77" y="271.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree_decrement (76,473,849 weighted cycles, 0.12%)</title><rect x="817.8" y="213" width="1.4" height="15.0" fill="rgb(238,152,36)" rx="2" ry="2" />
+<text  x="820.81" y="223.5" ></text>
+</g>
+<g >
+<title>_start (65,584,889,472 weighted cycles, 100.00%)</title><rect x="10.0" y="405" width="1180.0" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="13.00" y="415.5" >_start</text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_Auto_node::_Auto_node&lt;std::piecewise_construct_t const&amp;, std::tuple&lt;unsigned long const&amp;&gt;, std::tuple&lt;std::pmr::unsynchronized_pool_resource*&amp;&amp;&gt; &gt; (535,138,662 weighted cycles, 0.82%)</title><rect x="1030.1" y="245" width="9.6" height="15.0" fill="rgb(223,87,20)" rx="2" ry="2" />
+<text  x="1033.07" y="255.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (1,968,653,894 weighted cycles, 3.00%)</title><rect x="1139.7" y="277" width="35.4" height="15.0" fill="rgb(233,132,31)" rx="2" ry="2" />
+<text  x="1142.68" y="287.5" >std..</text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::_Rb_tree_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::allocate (522,386,798 weighted cycles, 0.80%)</title><rect x="1030.1" y="181" width="9.4" height="15.0" fill="rgb(239,159,38)" rx="2" ry="2" />
+<text  x="1033.07" y="191.5" ></text>
+</g>
+<g >
+<title>std::unordered_map&lt;unsigned long, hft::bench::StlBook::Location, std::hash&lt;unsigned long&gt;, std::equal_to&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt; &gt;::size (12,712,394,297 weighted cycles, 19.38%)</title><rect x="87.4" y="277" width="228.7" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="90.37" y="287.5" >std::unordered_map&lt;unsigned lo..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (82,835,085 weighted cycles, 0.13%)</title><rect x="437.1" y="229" width="1.5" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="440.13" y="239.5" ></text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::_Rb_tree_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::deallocate (471,492,048 weighted cycles, 0.72%)</title><rect x="76.6" y="181" width="8.5" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="79.60" y="191.5" ></text>
+</g>
+<g >
+<title>void std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::construct&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, unsigned long const&amp;, hft::bench::StlBook::Location&gt; (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="197" width="0.7" height="15.0" fill="rgb(232,124,29)" rx="2" ry="2" />
+<text  x="317.95" y="207.5" ></text>
+</g>
+<g >
+<title>hft::bench::StlBook::Order* std::__invoke_impl&lt;hft::bench::StlBook::Order*, std::uninitialized_construct_using_allocator&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;, hft::bench::StlBook::Order&gt; (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="149" width="197.2" height="15.0" fill="rgb(232,125,30)" rx="2" ry="2" />
+<text  x="828.60" y="159.5" >hft::bench::StlBook::Orde..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (10,661,196,825 weighted cycles, 16.26%)</title><rect x="123.1" y="133" width="191.8" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="126.13" y="143.5" >[libstdc++.so.6.0.33]</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_node (343,978,734 weighted cycles, 0.52%)</title><rect x="90.8" y="229" width="6.2" height="15.0" fill="rgb(247,197,47)" rx="2" ry="2" />
+<text  x="93.81" y="239.5" ></text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt;::allocate (11,259,988,223 weighted cycles, 17.17%)</title><rect x="112.4" y="181" width="202.5" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="115.36" y="191.5" >std::pmr::polymorphic_allo..</text>
+</g>
+<g >
+<title>std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt;* std::__detail::_Hashtable_alloc&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::_M_allocate_node&lt;unsigned long const&amp;, hft::bench::StlBook::Location&gt; (11,317,323,119 weighted cycles, 17.26%)</title><rect x="112.0" y="213" width="203.6" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="115.01" y="223.5" >std::__detail::_Hash_node&lt;..</text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_deallocate (140,145,395 weighted cycles, 0.21%)</title><rect x="1185.6" y="277" width="2.6" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="1188.64" y="287.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (203,862,348 weighted cycles, 0.31%)</title><rect x="1124.3" y="277" width="3.7" height="15.0" fill="rgb(212,34,8)" rx="2" ry="2" />
+<text  x="1127.32" y="287.5" ></text>
+</g>
+<g >
+<title>std::__invoke_result&lt;std::uninitialized_construct_using_allocator&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;, hft::bench::StlBook::Order&gt; (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="165" width="197.2" height="15.0" fill="rgb(245,187,44)" rx="2" ry="2" />
+<text  x="828.60" y="175.5" >std::__invoke_result&lt;std:..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (108,293,238 weighted cycles, 0.17%)</title><rect x="815.2" y="229" width="1.9" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="818.17" y="239.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_Scoped_node::_Scoped_node&lt;unsigned long const&amp;, hft::bench::StlBook::Location&gt; (11,317,323,119 weighted cycles, 17.26%)</title><rect x="112.0" y="229" width="203.6" height="15.0" fill="rgb(220,72,17)" rx="2" ry="2" />
+<text  x="115.01" y="239.5" >std::_Hashtable&lt;unsigned l..</text>
+</g>
+<g >
+<title>void std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_insert&lt;hft::bench::StlBook::Order&gt; (11,449,404,905 weighted cycles, 17.46%)</title><rect x="819.2" y="277" width="206.0" height="15.0" fill="rgb(222,79,19)" rx="2" ry="2" />
+<text  x="822.18" y="287.5" >void std::__cxx11::list&lt;hft..</text>
+</g>
+<g >
+<title>hft::bench::StlBook::levels (25,478,451 weighted cycles, 0.04%)</title><rect x="26.3" y="293" width="0.4" height="15.0" fill="rgb(237,150,36)" rx="2" ry="2" />
+<text  x="29.28" y="303.5" ></text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt;::deallocate (452,364,757 weighted cycles, 0.69%)</title><rect x="1177.5" y="229" width="8.1" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="1180.51" y="239.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (1,618,113,242 weighted cycles, 2.47%)</title><rect x="784.1" y="181" width="29.1" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="787.11" y="191.5" >[l..</text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::__detail::_Select1st, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (1,968,653,894 weighted cycles, 3.00%)</title><rect x="1139.7" y="261" width="35.4" height="15.0" fill="rgb(217,55,13)" rx="2" ry="2" />
+<text  x="1142.68" y="271.5" >std..</text>
+</g>
+<g >
+<title>std::unordered_map&lt;unsigned long, hft::bench::StlBook::Location, std::hash&lt;unsigned long&gt;, std::equal_to&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt; &gt;::find (509,636,640 weighted cycles, 0.78%)</title><rect x="1128.0" y="293" width="9.2" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="1130.99" y="303.5" ></text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_allocate (38,213,979 weighted cycles, 0.06%)</title><rect x="12.5" y="293" width="0.7" height="15.0" fill="rgb(222,78,18)" rx="2" ry="2" />
+<text  x="15.52" y="303.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::__detail::_Select1st, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (25,481,960 weighted cycles, 0.04%)</title><rect x="782.6" y="245" width="0.5" height="15.0" fill="rgb(217,55,13)" rx="2" ry="2" />
+<text  x="785.62" y="255.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (133,791,878 weighted cycles, 0.20%)</title><rect x="108.5" y="197" width="2.4" height="15.0" fill="rgb(233,132,31)" rx="2" ry="2" />
+<text  x="111.46" y="207.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::size (12,712,394,297 weighted cycles, 19.38%)</title><rect x="87.4" y="261" width="228.7" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="90.37" y="271.5" >std::_Hashtable&lt;unsigned long,..</text>
+</g>
+<g >
+<title>std::_Rb_tree_rebalance_for_erase (76,410,397 weighted cycles, 0.12%)</title><rect x="85.1" y="229" width="1.4" height="15.0" fill="rgb(205,2,0)" rx="2" ry="2" />
+<text  x="88.08" y="239.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (19,017,530,414 weighted cycles, 29.00%)</title><rect x="439.0" y="261" width="342.1" height="15.0" fill="rgb(212,34,8)" rx="2" ry="2" />
+<text  x="441.97" y="271.5" >std::_Hashtable&lt;unsigned long, std::pair&lt;unsig..</text>
+</g>
+<g >
+<title>std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_erase (2,025,831,004 weighted cycles, 3.09%)</title><rect x="39.6" y="261" width="36.4" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="42.58" y="271.5" >std..</text>
+</g>
+<g >
+<title>std::_Rb_tree_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;* std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_create_node&lt;std::piecewise_construct_t const&amp;, std::tuple&lt;unsigned long const&amp;&gt;, std::tuple&lt;std::pmr::unsynchronized_pool_resource*&amp;&amp;&gt; &gt; (535,138,662 weighted cycles, 0.82%)</title><rect x="1030.1" y="229" width="9.6" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="1033.07" y="239.5" ></text>
+</g>
+<g >
+<title>decltype (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="181" width="197.2" height="15.0" fill="rgb(220,73,17)" rx="2" ry="2" />
+<text  x="828.60" y="191.5" >decltype</text>
+</g>
+<g >
+<title>__libc_start_main (65,584,889,472 weighted cycles, 100.00%)</title><rect x="10.0" y="389" width="1180.0" height="15.0" fill="rgb(236,142,34)" rx="2" ry="2" />
+<text  x="13.00" y="399.5" >__libc_start_main</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (465,216,084 weighted cycles, 0.71%)</title><rect x="31.2" y="245" width="8.4" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="34.21" y="255.5" ></text>
+</g>
+<g >
+<title>std::__detail::_List_node_base::_M_unhook (70,079,756 weighted cycles, 0.11%)</title><rect x="74.8" y="245" width="1.2" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="77.76" y="255.5" ></text>
+</g>
+<g >
+<title>std::pmr::memory_resource::deallocate (452,364,757 weighted cycles, 0.69%)</title><rect x="1177.5" y="213" width="8.1" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="1180.51" y="223.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt; &gt;::allocate (11,259,988,223 weighted cycles, 17.17%)</title><rect x="112.4" y="197" width="202.5" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="115.36" y="207.5" >std::allocator_traits&lt;std:..</text>
+</g>
+<g >
+<title>std::pmr::memory_resource::deallocate (1,860,174,958 weighted cycles, 2.84%)</title><rect x="41.3" y="197" width="33.5" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="44.29" y="207.5" >st..</text>
+</g>
+<g >
+<title>std::pmr::memory_resource::deallocate (356,722,191 weighted cycles, 0.54%)</title><rect x="429.0" y="181" width="6.4" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="431.99" y="191.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_get_node (522,386,798 weighted cycles, 0.80%)</title><rect x="1030.1" y="213" width="9.4" height="15.0" fill="rgb(214,45,10)" rx="2" ry="2" />
+<text  x="1033.07" y="223.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_remove_bucket_begin (38,227,239 weighted cycles, 0.06%)</title><rect x="783.1" y="261" width="0.7" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="786.08" y="271.5" ></text>
+</g>
+<g >
+<title>void std::allocator_traits&lt;std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt; &gt;::construct&lt;hft::bench::StlBook::Order, hft::bench::StlBook::Order&gt; (10,958,860,344 weighted cycles, 16.71%)</title><rect x="825.6" y="245" width="197.2" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="828.60" y="255.5" >void std::allocator_trait..</text>
+</g>
+<g >
+<title>std::pmr::memory_resource::allocate (324,897,965 weighted cycles, 0.50%)</title><rect x="819.8" y="197" width="5.8" height="15.0" fill="rgb(213,40,9)" rx="2" ry="2" />
+<text  x="822.76" y="207.5" ></text>
+</g>
+<g >
+<title>std::pmr::memory_resource::allocate (522,386,798 weighted cycles, 0.80%)</title><rect x="1030.1" y="165" width="9.4" height="15.0" fill="rgb(213,40,9)" rx="2" ry="2" />
+<text  x="1033.07" y="175.5" ></text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_allocate (95,588,513 weighted cycles, 0.15%)</title><rect x="823.9" y="181" width="1.7" height="15.0" fill="rgb(222,78,18)" rx="2" ry="2" />
+<text  x="826.88" y="191.5" ></text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_allocate (10,914,277,340 weighted cycles, 16.64%)</title><rect x="826.4" y="101" width="196.4" height="15.0" fill="rgb(222,78,18)" rx="2" ry="2" />
+<text  x="829.40" y="111.5" >std::pmr::unsynchronized_..</text>
+</g>
+<g >
+<title>std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;* std::uninitialized_construct_using_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt;, unsigned long const&amp;, hft::bench::StlBook::Location&gt; (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="165" width="0.7" height="15.0" fill="rgb(213,37,8)" rx="2" ry="2" />
+<text  x="317.95" y="175.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (25,481,960 weighted cycles, 0.04%)</title><rect x="782.6" y="261" width="0.5" height="15.0" fill="rgb(233,132,31)" rx="2" ry="2" />
+<text  x="785.62" y="271.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_get_previous_node (25,461,387 weighted cycles, 0.04%)</title><rect x="1188.2" y="293" width="0.4" height="15.0" fill="rgb(242,170,40)" rx="2" ry="2" />
+<text  x="1191.17" y="303.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (57,336,247 weighted cycles, 0.09%)</title><rect x="1187.1" y="245" width="1.1" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1190.13" y="255.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (95,605,586 weighted cycles, 0.15%)</title><rect x="83.4" y="133" width="1.7" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="86.36" y="143.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (509,636,640 weighted cycles, 0.78%)</title><rect x="1128.0" y="277" width="9.2" height="15.0" fill="rgb(212,34,8)" rx="2" ry="2" />
+<text  x="1130.99" y="287.5" ></text>
+</g>
+<g >
+<title>hft::bench::StlBook::submit (62,482,233,079 weighted cycles, 95.27%)</title><rect x="13.2" y="309" width="1124.2" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="16.21" y="319.5" >hft::bench::StlBook::submit</text>
+</g>
+<g >
+<title>std::_List_node&lt;hft::bench::StlBook::Order&gt;* std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::_M_create_node&lt;hft::bench::StlBook::Order&gt; (11,283,758,309 weighted cycles, 17.20%)</title><rect x="819.8" y="261" width="203.0" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="822.76" y="271.5" >std::_List_node&lt;hft::bench..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;unsigned long&gt;, std::hash&lt;unsigned long&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::erase (2,032,232,276 weighted cycles, 3.10%)</title><rect x="781.1" y="293" width="36.6" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="784.13" y="303.5" >std..</text>
+</g>
+<g >
+<title>std::_Rb_tree&lt;unsigned long, std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt;, std::_Select1st&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;, std::less&lt;unsigned long&gt;, std::pmr::polymorphic_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt; &gt;::_M_put_node (471,492,048 weighted cycles, 0.72%)</title><rect x="76.6" y="213" width="8.5" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="79.60" y="223.5" ></text>
+</g>
+<g >
+<title>std::pmr::unsynchronized_pool_resource::do_deallocate (31,863,586 weighted cycles, 0.05%)</title><rect x="74.2" y="181" width="0.6" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="77.19" y="191.5" ></text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt;::deallocate (1,656,305,610 weighted cycles, 2.53%)</title><rect x="783.8" y="213" width="29.8" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="786.77" y="223.5" >st..</text>
+</g>
+<g >
+<title>std::pmr::polymorphic_allocator&lt;std::_List_node&lt;hft::bench::StlBook::Order&gt; &gt;::deallocate (363,090,222 weighted cycles, 0.55%)</title><rect x="428.9" y="197" width="6.5" height="15.0" fill="rgb(208,14,3)" rx="2" ry="2" />
+<text  x="431.88" y="207.5" ></text>
+</g>
+<g >
+<title>decltype (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="133" width="0.7" height="15.0" fill="rgb(220,73,17)" rx="2" ry="2" />
+<text  x="317.95" y="143.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (688,025,965 weighted cycles, 1.05%)</title><rect x="1010.4" y="69" width="12.4" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1013.39" y="79.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (25,486,609 weighted cycles, 0.04%)</title><rect x="114.5" y="149" width="0.5" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="117.53" y="159.5" ></text>
+</g>
+<g >
+<title>std::_Rb_tree_iterator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::PriceLevel&gt; &gt;::operator-- (82,849,821 weighted cycles, 0.13%)</title><rect x="817.7" y="229" width="1.5" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="820.69" y="239.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::list&lt;hft::bench::StlBook::Order, std::pmr::polymorphic_allocator&lt;hft::bench::StlBook::Order&gt; &gt;::push_back (11,449,404,905 weighted cycles, 17.46%)</title><rect x="819.2" y="293" width="206.0" height="15.0" fill="rgb(219,66,15)" rx="2" ry="2" />
+<text  x="822.18" y="303.5" >std::__cxx11::list&lt;hft::ben..</text>
+</g>
+<g >
+<title>auto std::uninitialized_construct_using_allocator&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, std::pmr::polymorphic_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;unsigned long const, hft::bench::StlBook::Location&gt;, false&gt; &gt;, unsigned long const&amp;, hft::bench::StlBook::Location&gt; (38,220,692 weighted cycles, 0.06%)</title><rect x="314.9" y="85" width="0.7" height="15.0" fill="rgb(242,171,41)" rx="2" ry="2" />
+<text  x="317.95" y="95.5" ></text>
+</g>
+</g>
+</svg>

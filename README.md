@@ -141,6 +141,71 @@ Three unpinned `./build/hft bench-pipeline 1000000` runs measured 14.46–16.31 
 
 The listener expects a live IPv4 multicast feed carrying MoldUDP64 packets with ITCH 5.0 message bodies. It reports normalized-event counts by message class and stops on malformed input or unrecoverable sequence discontinuity. If the event ring is full, it holds complete datagrams in a bounded 64-packet retry buffer and retries them in sequence on incoming packets and idle polls; it stops if that buffer fills. Configure the correct recovery server for the selected channel; the feed socket is also used to send retransmission requests and receive unicast responses. Validate channel, routing, and instrument metadata before using a venue feed.
 
+### Linux hardware profiling
+
+`hft_book_profile` compares the existing flat slab matcher with a reference using `std::map` price levels, `std::list` FIFO queues and an `std::unordered_map` order index. Both use the same anonymous-mapping policy. The STL nodes use a PMR pool to recycle storage within the mapping. The slab uses the same production matching code with its vectors and bitmap buffers backed by that mapping.
+
+The fixed trace seeds one million orders and warms each book with 500,000 iterations. Each measured iteration cancels a deterministic random resting order, re-adds it, posts two orders at a dedicated ask price, and submits a buy IOC that executes both in FIFO order. All four cells check the execution order and quantities, live-order counts, and the final top of book.
+
+The base case uses `MADV_NOHUGEPAGE`. The HugeTLB case requests explicit 2 MiB pages with `MAP_HUGETLB`. Both validate the arena in `/proc/self/smaps` after warm-up. Latency trials measure individual cancels and two-fill IOC submissions, including the clock-read overhead. The p99.99 values are histogram bucket lower bounds. Separate uninstrumented trials measure command throughput. The counter and flame graph passes enable Linux `perf` only around the measured trace. [Linux HugeTLB documentation](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html) · [Linux perf stat](https://man7.org/linux/man-pages/man1/perf-stat.1.html)
+
+Run on a dedicated Linux host or disposable VM with the requested pages and perf access. This example reserves 256 MiB in the host-wide 2 MiB HugeTLB pool.
+
+```sh
+cmake -S . -B build-profile -DCMAKE_BUILD_TYPE=Release -DHFT_PROFILE_FRAME_POINTERS=ON
+cmake --build build-profile --parallel --target hft_book_profile
+git clone https://github.com/brendangregg/FlameGraph.git build/FlameGraph
+git -C build/FlameGraph checkout --detach 41fee1f99f9276008b7cd112fca19dc3ea84ac32
+sudo sysctl -w vm.nr_hugepages=128
+sudo python3 benchmarks/profile_books.py --binary build-profile/hft_book_profile \
+  --flamegraph build/FlameGraph --output build/profile
+```
+
+#### Recorded ARM Linux results
+
+The four configurations ran on the same GitHub Actions **Arm Neoverse-V3** VM with Ubuntu 24.04, Linux 7.0.0, GCC 13.3 Release and perf 7.0.14. The benchmark thread was pinned to CPU 2. Each latency result is the median of five trials with **five million samples per operation per trial**. The median clock-read pair was 28 ns. Throughput is the median of three separate untimed-per-operation trials, each covering 20 million commands. All cells ended with one million live orders and identical top-of-book snapshots. [Profiling run](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52515071281) · [Raw trials and counters](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52515071281/artifacts/18141932998)
+
+| Book | Linux page size | Backed arena | Million commands/s | Cancel p50 / p99.99 | Two-fill IOC p50 / p99.99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| STL | 4 KiB | 85.85 MiB | 4.18 | 552 / 4,464 ns | 148 / 2,760 ns |
+| STL | 2 MiB HugeTLB | 88.00 MiB | 4.44 | 464 / 3,368 ns | 148 / 2,104 ns |
+| Slab | 4 KiB | 74.34 MiB | 12.98 | 264 / 3,336 ns | 68 / 280 ns |
+| Slab | 2 MiB HugeTLB | 76.00 MiB | 13.95 | 244 / 2,504 ns | 68 / 264 ns |
+
+The slab processed **3.11×** as many commands per second as STL with 4 KiB pages and **3.14×** with HugeTLB. HugeTLB raised median throughput by **6.3% for STL** and **7.5% for the slab**, and lowered median cancel p99.99 by about **25%** in both. STL cancel p99.99 varied across runs, from **4,088–9,920 ns** with base pages and **3,184–10,656 ns** with HugeTLB. The corresponding slab ranges were **3,216–3,432 ns** and **2,440–2,528 ns**. These are single-threaded measurements of local book operations on a VM. [All percentile and range results](docs/profiles/summary.json)
+
+| Book | Linux pages | IPC | Branch miss rate | L1D miss rate | L1 data TLB refill rate | LLC read miss rate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| STL | 4 KiB | 2.497 | 0.784% | 2.616% | 1.1930% | 88.49% |
+| STL | 2 MiB HugeTLB | 2.636 | 0.782% | 2.731% | 0.00355% | 91.35% |
+| Slab | 4 KiB | 1.825 | 0.916% | 1.066% | 0.8724% | 84.68% |
+| Slab | 2 MiB HugeTLB | 1.955 | 0.908% | 1.091% | 0.00259% | 83.32% |
+
+The table uses median ratios from three grouped `perf stat` trials. The data TLB rate divides `l1d_tlb_refill` by `l1d_tlb`, and the LLC rate divides `ll_cache_miss_rd` by `ll_cache_rd`. HugeTLB reduced the observed refill rate by about **336×** in each implementation. The median measured CPU migration count was zero in every case. [PMU event names and supplemental counters](docs/profiles/summary.json)
+
+The flame graphs show cycle-weighted stacks from separate `perf record -e cycles:u` runs at a requested 499 Hz. More than 99.7% of the stack weight in every graph included the benchmark trace. Download an SVG and open it in a browser for zoom and search. [FlameGraph tool](https://github.com/brendangregg/FlameGraph)
+
+<details>
+<summary>View STL and slab flame graphs</summary>
+
+**STL with 4 KiB pages**
+
+![Cycle-weighted STL flame graph with 4 KiB pages](docs/profiles/stl-base.svg)
+
+**STL with 2 MiB HugeTLB pages**
+
+![Cycle-weighted STL flame graph with 2 MiB HugeTLB pages](docs/profiles/stl-hugetlb.svg)
+
+**Slab with 4 KiB pages**
+
+![Cycle-weighted slab flame graph with 4 KiB pages](docs/profiles/slab-base.svg)
+
+**Slab with 2 MiB HugeTLB pages**
+
+![Cycle-weighted slab flame graph with 2 MiB HugeTLB pages](docs/profiles/slab-hugetlb.svg)
+
+</details>
+
 ### Offline Nasdaq ITCH BinaryFILE replay
 
 `replay-itch` validates each two-byte big-endian record length and applies the same ITCH wire checks as the live decoder. It builds full events only for the selected books. A BinaryFILE stream can finish with a zero-length footer. Nasdaq's public July 2019 archive finishes at clean EOF after the ITCH End of Messages event. Replay accepts that ending when the first record is Start of Messages and the last record is End of Messages. It rejects incomplete record lengths and payloads in either format. Pass an uncompressed file or stream the payload from gzip:

@@ -131,15 +131,17 @@ def flame_case(binary, case, args, cpu, root, event):
     with folded.open("w") as stream:
         run(["perl", str(args.flamegraph / "stackcollapse-perf.pl"), str(script)], stdout=stream)
     stacks = folded.read_text().splitlines()
-    samples = sum(int(line.rsplit(" ", 1)[1]) for line in stacks)
+    # stackcollapse-perf.pl sums perf's event periods when they are present.
+    weight = sum(int(line.rsplit(" ", 1)[1]) for line in stacks)
     trace = sum(int(line.rsplit(" ", 1)[1]) for line in stacks if "execute_trace" in line)
-    if samples < 100 or trace < samples * 0.85:
-        raise ValueError(f"{name} profile has insufficient hot-loop stack samples ({trace}/{samples})")
+    if len(stacks) < 10 or weight == 0 or trace < weight * 0.85:
+        raise ValueError(f"{name} profile has insufficient hot-loop weight ({trace}/{weight})")
+    unit = "weighted cycles" if event == "cycles:u" else "weighted CPU ns"
     with (root / f"{name}.svg").open("w") as stream:
         run(["perl", str(args.flamegraph / "flamegraph.pl"), "--title",
              f"{case[0].upper()} book / {case[1]} / Linux perf {event}",
-             "--countname", "samples", "--minwidth", "0.35", str(folded)], stdout=stream)
-    return {"event": event, "samples": samples, "hot_loop_samples": trace}
+             "--countname", unit, "--minwidth", "0.35", str(folded)], stdout=stream)
+    return {"event": event, "weight_unit": unit, "weight_total": weight, "hot_loop_weight": trace}
 
 
 def write_csv(path, rows):
@@ -229,7 +231,7 @@ def run_suite(args):
                      "clock_pair_p50_ns": statistics.median(int(row["clock_pair_p50_ns"])
                                                             for row in latency if selected(row)),
                      "perf": scores, "flame": flame})
-        print(f"{'-'.join(case)} sampled {flame['samples']} stacks", flush=True)
+        print(f"{'-'.join(case)} recorded {flame['weight_total']} {flame['weight_unit']}", flush=True)
 
     result = {"cpu": cpu, "latency_trials": args.latency_repetitions, "counter_trials": args.counter_repetitions,
               "latency_iterations": args.latency_iterations, "throughput_iterations": args.iterations,
