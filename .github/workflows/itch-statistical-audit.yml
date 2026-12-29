@@ -1,0 +1,55 @@
+name: Nasdaq purged walk-forward audit
+on:
+  push:
+    branches: [codex/itch-audit-validation]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Nasdaq session preparation tool
+        run: |
+          sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo apt-get install -y -qq libboost-dev libssl-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4
+          df -h .
+      - name: Download, checksum, and extract seven official AAPL sessions
+        run: python research/prepare_audit_sessions.py --engine build/hft --output build/sessions --parallel 2 --chunks 6
+      - name: Load and test the audit implementation
+        run: |
+          for attempt in $(seq 1 48); do
+            if git fetch -q origin refs/heads/codex/itch-audit-run; then
+              git checkout -q --detach FETCH_HEAD
+              echo "Audit implementation $(git rev-parse HEAD)"
+              break
+            fi
+            sleep 15
+          done
+          test -f research/statistical_audit.py
+          python -m pip install -r research/requirements.txt
+          python -m unittest discover -s research -v
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+      - name: Run walk-forward trials and audit fills
+        run: |
+          python research/statistical_audit.py --engine build/hft --sessions build/sessions --output build/audit
+          cat build/audit/daily_pnl.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audit-summary
+          path: |
+            build/audit/report.json
+            build/audit/trials.json
+            build/audit/folds.csv
+            build/audit/daily_pnl.csv
+            build/sessions/*.sha256
+          if-no-files-found: error
