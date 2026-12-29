@@ -40,6 +40,24 @@ struct FillSink {
     bool (*write)(void*, const Fill&) noexcept{};
 };
 
+struct QuoteObservation {
+    std::uint64_t record;
+    std::uint64_t timestamp_ns;
+    std::uint32_t bid_price4;
+    std::uint32_t ask_price4;
+    std::int64_t inventory;
+};
+
+struct QuotePrices {
+    std::uint32_t bid_price4{};
+    std::uint32_t ask_price4{};
+};
+
+struct QuotePolicy {
+    void* context{};
+    bool (*quote)(void*, const QuoteObservation&, QuotePrices&) noexcept{};
+};
+
 struct SimulationResult {
     feed::ItchReplayResult replay;
     const char* error{};
@@ -67,6 +85,6 @@ struct SimulationResult {
 
 [[nodiscard]] SimulationResult simulate_itch(std::istream& archive,
                                               const SimulationConfig& config,
-                                              FillSink sink = {});
+                                              FillSink sink = {}, QuotePolicy policy = {});
 
 } // namespace hft::sim

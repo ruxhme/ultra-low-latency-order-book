@@ -28,6 +28,8 @@ add_library(hft_core
     src/net/nasdaq_ntf_client.cpp
     src/order_book.cpp
     src/order_entry/ouch5.cpp
+    src/research/avellaneda_stoikov.cpp
+    src/research/itch_bbo.cpp
     src/sim/itch_simulator.cpp
     src/thread_affinity.cpp
 )

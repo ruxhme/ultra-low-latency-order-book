@@ -52,6 +52,7 @@ struct DelayedPrices {
     std::uint64_t due;
     std::uint64_t signal_ns;
     Prices prices;
+    std::uint64_t record{};
 };
 
 Prices prices_of(const BookSnapshot& snapshot) noexcept {
@@ -65,7 +66,8 @@ bool two_sided(const Prices& prices) noexcept {
 
 class Simulator {
 public:
-    Simulator(const SimulationConfig& config, FillSink sink) : config_(config), sink_(sink) {}
+    Simulator(const SimulationConfig& config, FillSink sink, QuotePolicy policy)
+        : config_(config), sink_(sink), policy_(policy) {}
 
     SimulationResult run(std::istream& archive) {
         const feed::ItchReplayConfig replay_config{.symbol = config_.symbol, .compact_prices = true};
@@ -132,7 +134,7 @@ private:
         }
         if (two_sided(market_prices_))
             result_.mark_price4_twice = static_cast<std::uint64_t>(market_prices_[0]) + market_prices_[1];
-        const DelayedPrices observation{now_ + config_.feed_latency_ns, now_, market_prices_};
+        const DelayedPrices observation{now_ + config_.feed_latency_ns, now_, market_prices_, last_record_};
         if (!feed_queue_.empty() && feed_queue_.back().due == observation.due)
             feed_queue_.back() = observation; // publish the last book at this timestamp
         else
@@ -169,10 +171,23 @@ private:
                 const bool valid = two_sided(observation.prices);
                 if (due < next_decision_ || (!valid && exchange_queue_.empty() &&
                     quotes_[0].shares == 0 && quotes_[1].shares == 0)) continue;
+                Prices desired{};
+                if (valid) {
+                    desired = observation.prices;
+                    if (policy_.quote != nullptr) {
+                        const QuoteObservation input{observation.record, observation.signal_ns,
+                            desired[0], desired[1], result_.inventory};
+                        QuotePrices prices{};
+                        if (!policy_.quote(policy_.context, input, prices))
+                            return fail("quote policy failed");
+                        desired = {prices.bid_price4, prices.ask_price4};
+                        if (desired[1] != 0 && desired[0] >= desired[1])
+                            return fail("quote policy returned crossed prices");
+                    }
+                }
                 next_decision_ = due + config_.quote_interval_ns;
                 ++result_.decisions;
-                exchange_queue_.push_back({due + config_.order_latency_ns, observation.signal_ns,
-                    valid ? observation.prices : Prices{}});
+                exchange_queue_.push_back({due + config_.order_latency_ns, observation.signal_ns, desired});
             }
         }
     }
@@ -291,6 +306,7 @@ private:
 
     const SimulationConfig& config_;
     FillSink sink_;
+    QuotePolicy policy_;
     SimulationResult result_{};
     std::unordered_map<std::uint64_t, PublicOrder> orders_;
     std::unordered_map<std::uint64_t, PublicLevel> levels_;
@@ -309,7 +325,8 @@ private:
 
 } // namespace
 
-SimulationResult simulate_itch(std::istream& archive, const SimulationConfig& config, FillSink sink) {
+SimulationResult simulate_itch(std::istream& archive, const SimulationConfig& config, FillSink sink,
+                               QuotePolicy policy) {
     constexpr std::uint64_t max_delay_ns = 86'400'000'000'000;
     if (config.symbol.empty() || config.feed_latency_ns > max_delay_ns ||
         config.order_latency_ns > max_delay_ns || config.quote_interval_ns > max_delay_ns ||
@@ -318,7 +335,7 @@ SimulationResult simulate_itch(std::istream& archive, const SimulationConfig& co
         !std::isfinite(config.taker_fee_bps) || std::abs(config.maker_rebate_bps) > 10'000 ||
         config.taker_fee_bps < 0 || config.taker_fee_bps > 10'000)
         return {.error = "invalid simulation configuration"};
-    return Simulator(config, sink).run(archive);
+    return Simulator(config, sink, policy).run(archive);
 }
 
 } // namespace hft::sim

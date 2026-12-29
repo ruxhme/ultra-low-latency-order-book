@@ -13,6 +13,8 @@
 #include "hft/order_book.hpp"
 #include "hft/order_entry/ouch5.hpp"
 #include "hft/price_bitmap.hpp"
+#include "hft/research/avellaneda_stoikov.hpp"
+#include "hft/research/itch_bbo.hpp"
 #include "hft/sim/itch_simulator.hpp"
 #include "hft/spsc_ring.hpp"
 #include "hft/types.hpp"
@@ -2031,6 +2033,63 @@ void test_simulated_cancel_arrival() {
     CHECK(result.posted == 3 && result.cancelled == 3);
 }
 
+void test_research_bbo_export_and_policy() {
+    SimCapture fixture;
+    fixture.add(21, make_delete(14, 1));
+    fixture.add(22, make_add(2, 14, 'B', 10, 100'000));
+    fixture.add(25, make_add(3, 14, 'B', 10, 100'000));
+    fixture.add(27, make_delete(14, 2));
+    fixture.add(30, make_execution('E', 14, 3, 5, 5));
+    fixture.trading(35, 'H');
+    fixture.add(36, make_add(20, 14, 'S', 8, 100'200));
+    fixture.trading(40, 'T');
+    fixture.finish(50);
+
+    std::istringstream archive(fixture.data);
+    std::ostringstream csv;
+    const auto bbo = hft::research::export_itch_bbo(archive, "AAPL", csv);
+    CHECK(bbo.replay.status == hft::feed::ItchReplayStatus::Complete);
+    CHECK(bbo.error == nullptr && bbo.segments == 3 && bbo.rows == 6);
+    CHECK(csv.str().find("6,10,1,100000,10,100200,10\n") != std::string::npos);
+    CHECK(csv.str().find("8,22,2,100000,10,100200,10\n") != std::string::npos);
+    CHECK(csv.str().find("14,40,3,100000,5,100200,18\n") != std::string::npos);
+
+    constexpr std::string_view header =
+        "record,timestamp_ns,bid_price4,ask_price4,fair_price4,variance_usd2_per_s\n";
+    std::istringstream signal_csv(std::string(header) + "8,22,100000,100200,100100,0.0001\n");
+    hft::research::ResearchQuotes research(signal_csv, {});
+    std::istringstream historical(fixture.data);
+    auto config = sim_config();
+    config.feed_latency_ns = 1;
+    config.order_latency_ns = 1;
+    config.quote_interval_ns = 1;
+    const auto result = hft::sim::simulate_itch(historical, config, {}, research.policy());
+    CHECK(result.error == nullptr && research.finish() && research.used() == 1);
+    CHECK(result.posted == 2 && result.max_shares_ahead == 10);
+    CHECK(result.taker_fills == 0);
+
+    std::istringstream wrong_csv(std::string(header) + "8,22,99900,100200,100100,0.0001\n");
+    hft::research::ResearchQuotes wrong(wrong_csv, {});
+    std::istringstream same_archive(fixture.data);
+    const auto rejected = hft::sim::simulate_itch(same_archive, config, {}, wrong.policy());
+    CHECK(rejected.error != nullptr && wrong.error() != nullptr);
+}
+
+void test_avellaneda_stoikov_inventory_and_ticks() {
+    const hft::research::QuoteConfig config{.kappa = 101};
+    hft::sim::QuotePrices neutral{}, long_position{}, short_position{};
+    hft::sim::QuoteObservation observation{1, 9, 100'000, 100'200, 0};
+    CHECK(hft::research::avellaneda_stoikov(config, observation, 100'100, 0.01, neutral));
+    observation.inventory = 10;
+    CHECK(hft::research::avellaneda_stoikov(config, observation, 100'100, 0.01, long_position));
+    observation.inventory = -10;
+    CHECK(hft::research::avellaneda_stoikov(config, observation, 100'100, 0.01, short_position));
+    CHECK(neutral.bid_price4 == 100'000 && neutral.ask_price4 == 100'200);
+    CHECK(long_position.bid_price4 == 99'900 && long_position.ask_price4 == neutral.ask_price4);
+    CHECK(short_position.bid_price4 == neutral.bid_price4 && short_position.ask_price4 == 100'300);
+    CHECK(!hft::research::avellaneda_stoikov(config, observation, 100'100, -1, neutral));
+}
+
 void run_test(std::string_view name, void (*test)()) {
     const int before = failures;
     test();
@@ -2047,6 +2106,8 @@ int main() {
     run_test("simulated FIFO, partial fills, halts, and rebates", test_simulated_fifo_and_accounting);
     run_test("simulated stale quotes, post-only rejects, and taker fees", test_simulated_latency_and_taker_fees);
     run_test("simulated cancel latency and timestamp ties", test_simulated_cancel_arrival);
+    run_test("regular-hours BBO export and archive-aligned research quotes", test_research_bbo_export_and_policy);
+    run_test("Avellaneda–Stoikov inventory skew and ticks", test_avellaneda_stoikov_inventory_and_ticks);
     run_test("price bitmap boundaries and hierarchy", test_price_bitmap_boundaries);
     run_test("price-time priority and partial fills", test_order_book_price_time_and_partial_fills);
     run_test("cancel, replace priority, and IOC", test_order_book_cancel_replace_and_ioc);

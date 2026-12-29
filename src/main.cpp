@@ -5,6 +5,8 @@
 #include "hft/net/coinbase_websocket.hpp"
 #include "hft/net/udp_multicast_receiver.hpp"
 #include "hft/order_book.hpp"
+#include "hft/research/avellaneda_stoikov.hpp"
+#include "hft/research/itch_bbo.hpp"
 #include "hft/sim/itch_simulator.hpp"
 #include "hft/spsc_ring.hpp"
 #include "hft/thread_affinity.hpp"
@@ -1038,7 +1040,28 @@ bool write_simulated_fill(void* opaque, const hft::sim::Fill& fill) noexcept {
     return out.good();
 }
 
-int run_itch_simulation(std::string_view path, const hft::sim::SimulationConfig& config, bool csv) {
+int run_bbo_export(std::string_view path, std::string_view symbol) {
+    std::ifstream file;
+    if (path != "-") file.open(std::string(path), std::ios::binary);
+    if (path != "-" && !file) {
+        std::cerr << "could not open BinaryFILE input: " << path << '\n';
+        return 2;
+    }
+    auto& input = path == "-" ? std::cin : file;
+    const auto result = hft::research::export_itch_bbo(input, symbol, std::cout);
+    if (result.error != nullptr || result.replay.status != hft::feed::ItchReplayStatus::Complete ||
+        !std::cout.flush()) {
+        std::cerr << "BBO export failed for " << symbol << " after " << result.replay.messages
+                  << " records (" << (result.error ? result.error : "replay or output error") << ")\n";
+        return 1;
+    }
+    std::cerr << "itch_bbo symbol=" << symbol << " records=" << result.replay.messages
+              << " rows=" << result.rows << " segments=" << result.segments << '\n';
+    return 0;
+}
+
+int run_itch_simulation(std::string_view path, const hft::sim::SimulationConfig& config, bool csv,
+                        std::string_view signals, const hft::research::QuoteConfig& quote_config) {
     std::ifstream file;
     std::istream* input = &std::cin;
     if (path != "-") {
@@ -1050,6 +1073,20 @@ int run_itch_simulation(std::string_view path, const hft::sim::SimulationConfig&
         input = &file;
     }
 
+    std::ifstream signal_file;
+    std::optional<hft::research::ResearchQuotes> research;
+    if (!signals.empty()) {
+        signal_file.open(std::string(signals));
+        if (!signal_file) {
+            std::cerr << "could not open research signals: " << signals << '\n';
+            return 2;
+        }
+        research.emplace(signal_file, quote_config);
+        if (research->error() != nullptr) {
+            std::cerr << research->error() << '\n';
+            return 2;
+        }
+    }
     if (csv) {
         std::cout << std::fixed << std::setprecision(12)
                   << "record,signal_ns,arrival_ns,fill_ns,priority_cutoff_record,public_order_id,side,price4,shares,"
@@ -1057,11 +1094,13 @@ int run_itch_simulation(std::string_view path, const hft::sim::SimulationConfig&
     }
     const auto start = std::chrono::steady_clock::now();
     const auto result = hft::sim::simulate_itch(*input, config,
-        {&std::cout, csv ? write_simulated_fill : nullptr});
+        {&std::cout, csv ? write_simulated_fill : nullptr},
+        research ? research->policy() : hft::sim::QuotePolicy{});
     const auto elapsed = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - start).count();
     if (result.error != nullptr) {
-        std::cerr << "simulation failed: " << result.error << '\n';
+        std::cerr << "simulation failed: "
+                  << (research && research->error() ? research->error() : result.error) << '\n';
         return 1;
     }
     using hft::feed::ItchReplayStatus;
@@ -1072,6 +1111,10 @@ int run_itch_simulation(std::string_view path, const hft::sim::SimulationConfig&
             std::cerr << "simulation replay failed (status " << static_cast<int>(result.replay.status)
                       << ", BinaryFILE " << binary_file_status_name(result.replay.binary_file_status)
                       << ") after " << result.replay.messages << " records\n";
+        return 1;
+    }
+    if (research && !research->finish()) {
+        std::cerr << research->error() << '\n';
         return 1;
     }
     if (csv && !std::cout.flush()) {
@@ -1110,11 +1153,20 @@ int run_itch_simulation(std::string_view path, const hft::sim::SimulationConfig&
         << " maker_rebates_usd=" << result.maker_rebates
         << " taker_fees_usd=" << result.taker_fees
         << " net_marked_pnl_usd=" << result.net_marked_pnl << '\n';
+    if (research) {
+        out << "research_quotes fair_value=" << (quote_config.use_signal_fair_value ? "signal" : "mid")
+            << " matched_signals=" << research->used()
+            << " gamma=" << quote_config.gamma << " kappa=" << quote_config.kappa
+            << " horizon_s=" << quote_config.horizon_seconds << " tick_price4=" << quote_config.tick_price4 << '\n';
+    }
     return 0;
 }
 
 int parse_itch_simulation(int argc, char** argv) {
     hft::sim::SimulationConfig config{};
+    hft::research::QuoteConfig quote_config{};
+    std::string_view signals;
+    bool quote_config_set = false;
     bool csv = false;
     for (int arg = 3; arg < argc; ++arg) {
         const std::string_view option = argv[arg];
@@ -1129,9 +1181,18 @@ int parse_itch_simulation(int argc, char** argv) {
         const char* const value = argv[++arg];
         std::uint64_t number{};
         if (option == "--symbol") config.symbol = value;
+        else if (option == "--signals" && *value != '\0') signals = value;
+        else if (option == "--fair-value" && (std::string_view(value) == "mid" || std::string_view(value) == "signal")) {
+            quote_config.use_signal_fair_value = std::string_view(value) == "signal";
+            quote_config_set = true;
+        } else if (option == "--tick-price4" && parse_u64(value, number) && number > 0 && number <= UINT32_MAX) {
+            quote_config.tick_price4 = static_cast<std::uint32_t>(number);
+            quote_config_set = true;
+        }
         else if (option == "--crossing" && std::string_view(value) == "take") config.take_on_cross = true;
         else if (option == "--crossing" && std::string_view(value) == "reject") config.take_on_cross = false;
-        else if (option == "--maker-rebate-bps" || option == "--taker-fee-bps") {
+        else if (option == "--maker-rebate-bps" || option == "--taker-fee-bps" ||
+                 option == "--gamma" || option == "--kappa" || option == "--risk-horizon-s") {
             char* end{};
             const double bps = std::strtod(value, &end);
             if (end == value || *end != '\0') {
@@ -1139,7 +1200,13 @@ int parse_itch_simulation(int argc, char** argv) {
                 return 2;
             }
             if (option == "--maker-rebate-bps") config.maker_rebate_bps = bps;
-            else config.taker_fee_bps = bps;
+            else if (option == "--taker-fee-bps") config.taker_fee_bps = bps;
+            else {
+                quote_config_set = true;
+                if (option == "--gamma") quote_config.gamma = bps;
+                else if (option == "--kappa") quote_config.kappa = bps;
+                else quote_config.horizon_seconds = bps;
+            }
         } else if (option == "--feed-latency-ns" && parse_u64(value, number)) config.feed_latency_ns = number;
         else if (option == "--order-latency-ns" && parse_u64(value, number)) config.order_latency_ns = number;
         else if (option == "--quote-interval-ns" && parse_u64(value, number)) config.quote_interval_ns = number;
@@ -1156,7 +1223,11 @@ int parse_itch_simulation(int argc, char** argv) {
         std::cerr << "simulate-itch requires --symbol SYMBOL\n";
         return 2;
     }
-    return run_itch_simulation(argv[2], config, csv);
+    if (quote_config_set && signals.empty()) {
+        std::cerr << "research quote settings require --signals FILE\n";
+        return 2;
+    }
+    return run_itch_simulation(argv[2], config, csv, signals, quote_config);
 }
 
 void usage(const char* program) {
@@ -1169,10 +1240,13 @@ void usage(const char* program) {
               << "         [--compact-prices | --price-units-per-tick N [--max-price-ticks N]]\n"
               << "         [--max-orders N]\n"
               << "  " << program << " replay-itch <BinaryFILE|-> --all-symbols [--max-orders N]\n"
+              << "  " << program << " export-itch-bbo <BinaryFILE|-> --symbol SYMBOL\n"
               << "  " << program << " simulate-itch <BinaryFILE|-> --symbol SYMBOL\n"
               << "         [--feed-latency-ns N] [--order-latency-ns N] [--quote-interval-ns N]\n"
               << "         [--quote-size N] [--inventory-limit N] [--crossing reject|take]\n"
               << "         [--maker-rebate-bps BPS] [--taker-fee-bps BPS] [--fills-csv]\n"
+              << "         [--signals FILE [--fair-value mid|signal] [--gamma N] [--kappa N]\n"
+              << "          [--risk-horizon-s N] [--tick-price4 N]]\n"
               << "  " << program << " live <product-id> [seconds]\n"
               << "  " << program << " listen <group> <port> [--interface IPV4]\n"
               << "         [--backup GROUP [--backup-port PORT] [--backup-interface IPV4]]\n"
@@ -1255,6 +1329,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         return run_feed_benchmark(packets);
+    }
+    if (mode == "export-itch-bbo") {
+        if (argc != 5 || std::string_view(argv[3]) != "--symbol" || std::string_view(argv[4]).empty()) {
+            usage(argv[0]);
+            return 2;
+        }
+        return run_bbo_export(argv[2], argv[4]);
     }
     if (mode == "simulate-itch") {
         if (argc < 3) {
