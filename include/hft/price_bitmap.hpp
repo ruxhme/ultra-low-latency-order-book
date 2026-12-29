@@ -57,8 +57,17 @@ public:
         return find_first(0, 0);
     }
 
+    [[nodiscard]] std::size_t first_at_or_after(std::size_t start) const noexcept {
+        return start < bit_count_ ? find_first(0, start) : npos;
+    }
+
     [[nodiscard]] std::size_t last() const noexcept {
         return bit_count_ == 0 ? npos : find_last(0, bit_count_ - 1U);
+    }
+
+    [[nodiscard]] std::size_t last_at_or_before(std::size_t start) const noexcept {
+        if (bit_count_ == 0) return npos;
+        return find_last(0, start < bit_count_ ? start : bit_count_ - 1U);
     }
 
     static constexpr std::size_t npos = std::numeric_limits<std::size_t>::max();

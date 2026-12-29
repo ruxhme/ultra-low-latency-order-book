@@ -63,6 +63,18 @@ public:
         return result;
     }
 
+    ItchDepthSnapshot depth() const noexcept {
+        ItchDepthSnapshot result{};
+        result.live_orders = orders_.size();
+        std::size_t rank = 0;
+        for (auto level = bids_.rbegin(); level != bids_.rend() && rank < result.bids.size(); ++level)
+            result.bids[rank++] = level_snapshot(*level);
+        rank = 0;
+        for (auto level = asks_.begin(); level != asks_.end() && rank < result.asks.size(); ++level)
+            result.asks[rank++] = level_snapshot(*level);
+        return result;
+    }
+
 private:
     struct Level {
         std::uint64_t quantity{};
@@ -123,6 +135,16 @@ struct ReplayBook {
     BookSnapshot snapshot() const noexcept {
         if (sparse) return sparse->snapshot();
         return dense ? dense->snapshot() : BookSnapshot{};
+    }
+
+    ItchDepthSnapshot depth() const noexcept {
+        if (sparse) return sparse->depth();
+        ItchDepthSnapshot result{};
+        if (dense) {
+            dense->depth(result.bids, result.asks);
+            result.live_orders = dense->live_orders();
+        }
+        return result;
     }
 
     bool apply(const MarketEvent& event, ItchReplayBookResult& result) {
@@ -312,6 +334,9 @@ bool replay_message(void* opaque, std::span<const std::byte> message) noexcept {
         return context.fail(ItchReplayStatus::BookAllocationFailed, index);
     }
     ++result.book_events;
+    if (context.observer.on_depth != nullptr && event.kind != MarketEventKind::Trade &&
+        !context.observer.on_depth(context.observer.context, index, message_number, book.depth()))
+        return context.fail(ItchReplayStatus::ObserverRejected, index);
     if (context.observer.on_snapshot != nullptr && event.kind != MarketEventKind::Trade)
         return observe_book(context, index, message, book.snapshot());
     return true;

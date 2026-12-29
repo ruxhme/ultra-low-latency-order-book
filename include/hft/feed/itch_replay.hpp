@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <istream>
 #include <ostream>
 #include <span>
@@ -76,6 +77,12 @@ struct ItchReplayNamedBookResult : ItchReplayBookResult {
     std::string symbol;
 };
 
+struct ItchDepthSnapshot {
+    std::array<LevelSnapshot, 10> bids{};
+    std::array<LevelSnapshot, 10> asks{};
+    std::size_t live_orders{};
+};
+
 struct ItchReplayBooksObserver {
     void* context{};
     // Book indexes follow the order of the requested symbols. A system event
@@ -84,6 +91,9 @@ struct ItchReplayBooksObserver {
                         const BookSnapshot&) noexcept{};
     bool include_trading_actions{};
     bool include_stock_directory{};
+    // Called only after displayed order mutations. Book prices use the replay's
+    // selected price scale, as in the top-of-book observer.
+    bool (*on_depth)(void*, std::size_t, std::uint64_t, const ItchDepthSnapshot&) noexcept{};
 };
 
 // Reads the archive once and routes selected records by ITCH stock locate.

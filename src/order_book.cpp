@@ -350,4 +350,22 @@ BookSnapshot OrderBook::snapshot() const noexcept {
     return book;
 }
 
+void OrderBook::depth(std::span<LevelSnapshot> bids, std::span<LevelSnapshot> asks) const noexcept {
+    if (!bids.empty()) {
+        auto price = bid_prices_.last();
+        for (auto& level : bids) {
+            level = price == PriceBitmap::npos ? LevelSnapshot{} : level_snapshot(Side::Buy, price);
+            price = price == PriceBitmap::npos || price == 0 ? PriceBitmap::npos
+                                                          : bid_prices_.last_at_or_before(price - 1);
+        }
+    }
+    if (!asks.empty()) {
+        auto price = ask_prices_.first();
+        for (auto& level : asks) {
+            level = price == PriceBitmap::npos ? LevelSnapshot{} : level_snapshot(Side::Sell, price);
+            price = price == PriceBitmap::npos ? PriceBitmap::npos : ask_prices_.first_at_or_after(price + 1);
+        }
+    }
+}
+
 } // namespace hft

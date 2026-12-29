@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory_resource>
+#include <span>
 #include <vector>
 
 namespace hft {
@@ -79,6 +80,8 @@ public:
     // market-by-order mirror, with the instrument's price scale configured.
     [[nodiscard]] bool apply_market_event(const MarketEvent& event) noexcept;
     [[nodiscard]] BookSnapshot snapshot() const noexcept;
+    // Writes occupied ranks best-first and clears any remaining entries.
+    void depth(std::span<LevelSnapshot> bids, std::span<LevelSnapshot> asks) const noexcept;
     [[nodiscard]] std::size_t live_orders() const noexcept { return live_orders_; }
 
 private:

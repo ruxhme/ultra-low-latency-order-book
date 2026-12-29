@@ -74,6 +74,18 @@ public:
         return book;
     }
 
+    hft::feed::ItchDepthSnapshot depth() const {
+        hft::feed::ItchDepthSnapshot result{};
+        result.live_orders = orders_.size();
+        std::size_t rank = 0;
+        for (auto level = bids_.rbegin(); level != bids_.rend() && rank < result.bids.size(); ++level)
+            result.bids[rank++] = level_snapshot(*level);
+        rank = 0;
+        for (auto level = asks_.begin(); level != asks_.end() && rank < result.asks.size(); ++level)
+            result.asks[rank++] = level_snapshot(*level);
+        return result;
+    }
+
 private:
     using Levels = std::map<std::uint64_t, Level>;
     std::unordered_map<std::uint64_t, Order> orders_;
@@ -297,8 +309,57 @@ int verify(const char* path, std::span<const hft::feed::ItchReplayConfig> config
 // observation. Full-market verification keeps only live reference books.
 class AllReference {
 public:
-    explicit AllReference(const char* path) : input_(path, std::ios::binary) {
+    explicit AllReference(const char* path, std::span<const hft::feed::ItchReplayConfig> selected = {})
+        : input_(path, std::ios::binary), depth_only_(!selected.empty()) {
         if (!input_) throw std::runtime_error("cannot open reference input");
+        for (const auto& config : selected) instruments_.push_back({std::string(config.symbol), 0});
+    }
+
+    static bool compare_depth(void* opaque, std::size_t index, std::uint64_t record,
+                              const hft::feed::ItchDepthSnapshot& actual) noexcept {
+        auto& self = *static_cast<AllReference*>(opaque);
+        try {
+            if (!self.next_event() || self.records_ != record || self.expected_index_ != index)
+                throw std::runtime_error("depth event record or symbol index differs");
+            const auto& instrument = self.instruments_[index];
+            const auto expected = instrument.book.depth();
+            if (expected.live_orders != actual.live_orders)
+                throw std::runtime_error("live order count differs for " + instrument.symbol);
+            const auto levels_match = [&](const auto& reference, const auto& replay, const char* side) {
+                for (std::size_t rank = 0; rank < reference.size(); ++rank) {
+                    const auto& a = reference[rank];
+                    const auto& b = replay[rank];
+                    if (a.present != b.present || a.price_ticks != b.price_ticks ||
+                        a.quantity != b.quantity || a.order_count != b.order_count)
+                        throw std::runtime_error(instrument.symbol + " " + side + " rank " +
+                                                 std::to_string(rank + 1) + " differs");
+                }
+            };
+            levels_match(expected.bids, actual.bids, "bid");
+            levels_match(expected.asks, actual.asks, "ask");
+            return true;
+        } catch (const std::exception& error) {
+            std::cerr << "reference record " << self.records_ << ": " << error.what() << '\n';
+            return false;
+        }
+    }
+
+    void finish_depth(const hft::feed::ItchReplaySessionResult& replay,
+                      std::span<const hft::feed::ItchReplayBookResult> books) {
+        if (next_event() || system_events_ != "OSQMEC" || replay.messages != records_ ||
+            books.size() != instruments_.size())
+            throw std::runtime_error("depth replay ended before its reference");
+        for (std::size_t index = 0; index < books.size(); ++index) {
+            const auto& book = books[index];
+            const auto& instrument = instruments_[index];
+            if (!book.has_book || instrument.checked == 0 || book.stock_locate != instrument.locate ||
+                !books_match(instrument.book.snapshot(), book.book, 1))
+                throw std::runtime_error("final depth reference differs for " + instrument.symbol);
+            std::cout << "verified_depth symbol=" << instrument.symbol << " comparisons=" << instrument.checked
+                      << " ranks_per_side=10 ending_live_orders=" << book.book.live_orders << '\n';
+        }
+        std::cout << "verified_depth_session records=" << records_ << " system_events=" << system_events_
+                  << " comparisons=" << checked_ << '\n';
     }
 
     static bool compare(void* opaque, std::size_t index, std::uint64_t record,
@@ -374,6 +435,7 @@ private:
                 if (!std::string_view("OSQMEC").starts_with(system_events_) ||
                     (system_events_ == "O" && records_ != 1))
                     throw std::runtime_error("unexpected System Event sequence");
+                if (depth_only_) continue;
                 system_slot_ = 0;
                 system_count_ = std::max<std::size_t>(1, instruments_.size());
                 return true;
@@ -384,6 +446,19 @@ private:
                     throw std::runtime_error("invalid Stock Directory record");
                 auto symbol = std::string_view(reinterpret_cast<const char*>(message.data() + 11), 8);
                 while (!symbol.empty() && symbol.back() == ' ') symbol.remove_suffix(1);
+                if (depth_only_) {
+                    for (std::size_t index = 0; index < instruments_.size(); ++index) {
+                        auto& instrument = instruments_[index];
+                        if (instrument.symbol != symbol) continue;
+                        if ((slot != 0 && slot != index + 1U) ||
+                            (instrument.locate != 0 && instrument.locate != locate))
+                            throw std::runtime_error("inconsistent selected Stock Directory assignment");
+                        instrument.locate = locate;
+                        locate_slots_[locate] = static_cast<std::uint16_t>(index + 1U);
+                        break;
+                    }
+                    continue;
+                }
                 if (slot != 0) {
                     if (instruments_[slot - 1U].symbol != symbol)
                         throw std::runtime_error("inconsistent Stock Directory assignment");
@@ -395,6 +470,7 @@ private:
                 return true;
             }
             if (order_types.find(type) == std::string_view::npos) continue;
+            if (depth_only_ && slot == 0) continue;
             if (slot == 0) throw std::runtime_error("order arrived before Stock Directory assignment");
             expected_index_ = slot - 1U;
             auto& instrument = instruments_[expected_index_];
@@ -427,7 +503,23 @@ private:
     std::size_t expected_index_{};
     std::size_t system_slot_{};
     std::size_t system_count_{};
+    bool depth_only_{};
 };
+
+int verify_depth(const char* path, std::span<const hft::feed::ItchReplayConfig> configs,
+                 std::uint64_t& records) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open depth replay input");
+    AllReference reference(path, configs);
+    std::vector<hft::feed::ItchReplayBookResult> books(configs.size());
+    const auto result = hft::feed::replay_itch_books(input, configs, books,
+        {.context = &reference, .on_depth = AllReference::compare_depth});
+    records = result.failure_message == 0 ? result.messages : result.failure_message;
+    if (result.status != hft::feed::ItchReplayStatus::Complete)
+        throw std::runtime_error("depth replay failed with status " + std::to_string(static_cast<int>(result.status)));
+    reference.finish_depth(result, books);
+    return 0;
+}
 
 int verify_all(const char* path, std::uint64_t& records) {
     std::ifstream input(path, std::ios::binary);
@@ -450,10 +542,12 @@ int verify_all(const char* path, std::uint64_t& records) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool compact = argc >= 4 && std::string_view(argv[argc - 1]) == "--compact-prices";
+    const bool depth = argc >= 4 && std::string_view(argv[argc - 1]) == "--depth-10";
+    const bool compact = depth || (argc >= 4 && std::string_view(argv[argc - 1]) == "--compact-prices");
     const bool all = argc == 3 && std::string_view(argv[2]) == "--all-symbols";
     if (argc != 5 && !compact && !all) {
         std::cerr << "usage: verify_itch_session FILE SYMBOL [SYMBOL ...] --compact-prices\n"
+                     "       verify_itch_session FILE SYMBOL [SYMBOL ...] --depth-10\n"
                      "       verify_itch_session FILE SYMBOL PRICE_UNITS_PER_TICK MAX_PRICE_TICKS\n"
                      "       verify_itch_session FILE --all-symbols\n";
         return 2;
@@ -473,6 +567,7 @@ int main(int argc, char** argv) {
             config.symbol = argv[index];
             configs.push_back(config);
         }
+        if (depth) return verify_depth(argv[1], configs, records);
         return verify(argv[1], configs, records);
     } catch (const std::exception& error) {
         std::cerr << "verification failed at record " << records << ": " << error.what() << '\n';
