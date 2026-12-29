@@ -52,6 +52,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, and exact reconstruction of selected or all Stock Directory books in one pass. Fixture tests cover non-seekable input and interleaved symbols. |
 | Historical strategy simulation | Single-symbol FIFO shadow quotes, independent feed and order-entry delays, an inventory cap, maker rebates, optional best-level taker fills and a fill CSV. |
 | Microstructure research | Event-level OFI, absorbing-Markov micro-price, and held-out Avellaneda–Stoikov quotes replayed through the FIFO simulator. |
+| Statistical strategy audit | Expanding, purged and embargoed walk-forward fits, a fixed trial grid, session-level Deflated Sharpe, reconciled PnL, and 100 ms / 1 s fill markouts. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -376,6 +377,49 @@ The two quote policies used the same post-only FIFO execution, 10 μs delay per 
 | IWM | Markov + OFI | 29 / 2,760 | 0 | 17.00 | 8.69 | 25.69 |
 
 The audit checked **1,212 fills** for held-out timing, latency, fees and inventory. Repeating the signal-policy run produced byte-identical fill logs for both symbols. On a GitHub Actions AMD EPYC 7763 runner, each full-file quote replay took **5.89–6.04 s** with CSV fill output enabled. These are within-session results from one trading day using fixed A–S parameters. [Reproduction workflow](https://github.com/ruxhme/ultra-low-latency-order-book/tree/24cc6615807d7f7417e71cd35d31de2e19be377c)
+
+### Purged and embargoed statistical audit
+
+The audit fits the same OFI, Markov and variance models on expanding chronological history. The first two eligible dates are training warm-up. Each later date supplies two test windows, **10:30–13:30** and **13:31–16:00 ET**, with exclusive end times. Past test data can enter a later fit once its labels are known. Every fit uses only information intervals ending strictly before its test window. Intervals touching the test boundary are purged. Intervals overlapping a 60-second embargo after any earlier test window are excluded from later fits. The report counts both exclusions separately for OFI labels, Markov transitions and one-second variance observations. [López de Prado, Chapter 7](https://www.wiley.com/en-us/shop/general-finance-investments/advances-in-financial-machine-learning-p-9781119482109)
+
+The fixed grid crosses midpoint and Markov + OFI fair values with risk aversion **0.001 or 0.003** and liquidity decay **120 or 180**. All eight configurations use the same 100-share quote size, 500-share inventory cap, 5 s risk horizon, 10 ms minimum refresh, 10 μs feed and order-entry delays per leg, and 0.2 bps maker rebate. Each test window starts flat and ends marked at its last valid midpoint. A separate FIFO ledger reconciles realized PnL, unrealized PnL and signed fees to simulator net PnL. Test windows end at a mark with no modeled liquidation trade or liquidation cost.
+
+Sharpe uses one observation per held-out session, computed by summing its two separately marked window PnLs and dividing by a fixed **$250,000** reporting capital. The audit reports unannualized Sharpe, the probability of exceeding zero under the Probabilistic Sharpe calculation, and Deflated Sharpe against the expected best null Sharpe over the full grid. It uses the sample variance of the candidate Sharpes, each candidate’s skewness and non-excess kurtosis, and all eight attempts as the independent-trial count for a conservative sensitivity to correlation in the grid. The report also shows the observed average pairwise return correlation. The highest held-out Sharpe identifies the reported winner after the grid run. The correction covers this grid, and the small, nonconsecutive session sample limits statistical inference. [Bailey and López de Prado](https://www.davidhbailey.com/dhbpapers/deflated-sharpe.pdf)
+
+For a buy fill, gross markout is the as-of midpoint at **100 ms** or **1 s** after the fill minus the execution price. Sell fills reverse the sign. Net markout subtracts the signed execution fee per share. The audit also reports signed midpoint movement from the fill-time midpoint. It weights all markouts by eligible shares and drops horizons outside the same valid BBO segment or test window. Markouts are diagnostics distinct from the reconciled fold PnL.
+
+```sh
+python3 research/prepare_audit_sessions.py \
+  --engine build/hft --output build/audit-sessions --symbol AAPL
+OPENBLAS_NUM_THREADS=1 build/research-venv/bin/python research/statistical_audit.py \
+  --engine build/hft --sessions build/audit-sessions --output build/strategy-audit --symbol AAPL
+```
+
+The preparation step checks the published compressed sizes and pinned SHA-256 hashes, verifies gzip integrity and validates the full ITCH stream. It retains each selected symbol locally with system events, trading actions, and displayed order updates. Archive record IDs in the audit refer to these compact files. The seven downloads total about 31 GB. Downloads are transient and may need roughly 12 GB of free space with the default concurrency. The audit writes `trials.json`, `folds.csv`, `daily_pnl.csv`, and `report.json` plus local fill logs. [Nasdaq sample archive](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/)
+
+#### Seven-session AAPL audit results
+
+The audit scanned **2,369,197,548 Nasdaq ITCH records** across seven full sessions. January 30 and March 27, 2019 provided the warm-up. July 30, August 30, October 30 and December 30, 2019 and January 30, 2020 supplied **10 held-out windows across 5 sessions**. The ten fits purged **314 OFI labels, 10 Markov transitions and 20 variance samples** and excluded another **54,383, 19,993 and 1,540**, respectively, under the embargo. These counts sum the exclusions across fits. The audit reconciled **122,117 simulated fills** across the eight configurations. [Validation workflow](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52508148410) · [Per-fold results and daily PnL](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52508148410/artifacts/18140986505)
+
+| Fair value | γ | κ | Net marked PnL | Sharpe per session | Deflated Sharpe |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Midpoint | 0.003 | 120 | −$1,286.53 | −0.2805 | 11.24% |
+| Midpoint | 0.001 | 120 | −$1,469.86 | −0.3068 | 10.11% |
+| Markov + OFI | 0.001 | 120 | −$1,343.73 | −0.3502 | 9.64% |
+| Midpoint | 0.001 | 180 | −$1,827.28 | −0.4045 | 5.43% |
+| Markov + OFI | 0.003 | 120 | −$1,733.85 | −0.5143 | 5.14% |
+| Markov + OFI | 0.001 | 180 | −$2,164.46 | −0.6545 | 1.76% |
+| Midpoint | 0.003 | 180 | −$2,723.75 | −0.6812 | 0.03% |
+| Markov + OFI | 0.003 | 180 | −$2,409.25 | −0.7475 | 0.07% |
+
+All eight configurations lost money. The highest-Sharpe configuration had a zero-benchmark Probabilistic Sharpe of **26.71%** and a multiple-testing benchmark Sharpe of **0.2672** per session. Average pairwise return correlation was **0.937**. Its PnL reconciled to **−$5,596.45** realized, **+$13.82** in ending inventory marks, and **+$4,296.10** in maker rebates. The five nonconsecutive held-out session returns make the Sharpe estimates exploratory.
+
+| Highest-Sharpe configuration | Eligible fills | Eligible shares | Gross markout | Net markout | Signed midpoint move |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 ms | 13,741 | 798,813 | −0.3135¢ | +0.2241¢ | −1.0864¢ |
+| 1 s | 13,699 | 796,411 | −0.4311¢ | +0.1067¢ | −1.2038¢ |
+
+Markout and midpoint move are in cents per share. Both gross markouts were negative, with rebates accounting for the positive net markouts. The strategy still lost money over the full test windows.
 
 ### Live Coinbase market data
 
