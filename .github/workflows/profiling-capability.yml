@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04-arm]
     steps:
       - name: Check PMU and page backing
         run: |
@@ -23,3 +23,15 @@ jobs:
           sudo sysctl -w vm.nr_hugepages=128 || true
           grep -E 'Huge|MemAvailable' /proc/meminfo
           sudo perf record -q -e cpu-clock:u -o /tmp/probe-perf.data -F 499 -g -- python3 -c 'print(sum(range(5000000)))' && sudo perf script -i /tmp/probe-perf.data | head -15 || true
+
+          for pmu in /sys/bus/event_source/devices/armv8_pmuv3*; do
+            ls "$pmu/events/"
+            for pair in 'l1d_tlb l1d_tlb_refill' 'll_cache ll_cache_miss' 'll_cache_rd ll_cache_miss_rd' 'l3d_cache l3d_cache_refill' 'l2d_cache l2d_cache_refill'; do
+              read -r access miss <<< "$pair"
+              if [[ -f "$pmu/events/$access" && -f "$pmu/events/$miss" ]]; then
+                name="$(basename "$pmu")"
+                cat "$pmu/events/$access" "$pmu/events/$miss"
+                sudo perf stat -x, -e "$name/$access/u,$name/$miss/u" -- python3 -c 'a=bytearray(200_000_000); print(sum(a[::4096]))' || true
+              fi
+            done
+          done
