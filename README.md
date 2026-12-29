@@ -51,6 +51,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Binary market-data pipeline | UDP multicast, Linux `recvmmsg`, MoldUDP64 sequencing and bounded retransmission recovery, all 23 ITCH 5.0 type IDs, 64-byte event ring, atomic packet batches, and a bounded ordered retry buffer for event-ring backpressure; every type, malformed-size, and retry path tested. |
 | Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, and exact reconstruction of selected or all Stock Directory books in one pass. Fixture tests cover non-seekable input and interleaved symbols. |
 | Historical strategy simulation | Single-symbol FIFO shadow quotes, independent feed and order-entry delays, an inventory cap, maker rebates, optional best-level taker fills and a fill CSV. |
+| Microstructure research | Event-level OFI, absorbing-Markov micro-price, and held-out Avellaneda–Stoikov quotes replayed through the FIFO simulator. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -314,6 +315,68 @@ Post-only fill volume fell **13.0%** between 10 μs and 5 ms and crossing reject
 
 The five scenarios and repeated baseline took **3.68–3.73 s** each on a GitHub Actions AMD EPYC 9V45 runner with GCC 13.3 in Release mode, peaking at **10.8 MiB RSS**. That is **75.65–76.74 million archive records/s** for a full-file scan with one symbol simulated. Timing used the uncompressed file, after a separate verification pass, with fill CSV output enabled. Download, decompression, and audit ran outside the timed passes. [Audit implementation and commands](https://github.com/ruxhme/ultra-low-latency-order-book/tree/a1e53d58549bb515063bc82b8c030af6ec835553)
 
+### Microstructure research pipeline
+
+Export regular-hours, two-sided BBO snapshots from the same BinaryFILE replay used by the simulator. The export retains archive record IDs, effective exchange timestamps, exact Price(4) prices, and displayed share quantities. A halt or an invalid BBO breaks the continuous segment. The signal pipeline uses Polars for CSV input and output and NumPy for fitting and evaluation.
+
+```sh
+python3 -m venv build/research-venv
+build/research-venv/bin/python -m pip install -r research/requirements.txt
+build/research-venv/bin/python -m unittest discover -s research
+./build/hft export-itch-bbo build/session.itch --symbol AAPL > build/aapl-bbo.csv
+OPENBLAS_NUM_THREADS=1 build/research-venv/bin/python research/microstructure.py \
+  build/aapl-bbo.csv --output build/aapl-research --train-fraction 0.6 --tick-price4 100
+for fair in mid signal; do
+  ./build/hft simulate-itch build/session.itch --symbol AAPL \
+    --signals build/aapl-research/signals.csv --fair-value "$fair" \
+    --gamma 0.001 --kappa 120 --risk-horizon-s 5 --tick-price4 100 \
+    --feed-latency-ns 10000 --order-latency-ns 10000 --quote-interval-ns 10000000 \
+    --quote-size 100 --inventory-limit 500 --crossing reject \
+    --maker-rebate-bps 0.2 --taker-fee-bps 0.3 --fills-csv > "build/aapl-research/${fair}-fills.csv"
+done
+```
+
+The first 60% of elapsed snapshot time fits the models. Evaluation and simulated orders start in the remaining window. Training labels must end before the split, and transitions and price-change labels stay within continuous segments. The pipeline writes `ofi_buckets.csv`, `report.json`, and record-aligned `signals.csv`. The report includes bucket fits, held-out errors, state coverage, and model offsets.
+
+- **Order flow imbalance.** The event contribution uses price and size changes on both sides of the BBO. The report fits the same-window midpoint change against signed OFI over 100 ms, 1 s, and 10 s buckets. A separate causal regression uses trailing 100 ms OFI to forecast the following 100 ms midpoint change. Both regressions fit on the training window, and the report scores them separately. [Cont, Kukanov and Stoikov](https://arxiv.org/abs/1011.6402)
+- **Markov micro-price.** Changed BBOs map into nine imbalance states and four spread buckets. The fit mirrors observations around balanced depth, estimates no-jump and post-jump transitions and solves for the expected first jump. It propagates that correction through the post-jump matrix for two- and five-jump predictions. States without a path to an observed jump fall back to the midpoint. Held-out RMSE compares the Markov estimate, midpoint, and size-weighted midpoint against the same future mid-price jumps. [Stoikov](https://doi.org/10.1080/14697688.2018.1489139)
+- **Avellaneda–Stoikov quotes.** Both strategies apply the inventory reservation price `r = fair − inventory × γ × variance_rate × horizon` and half-spread `γ × variance_rate × horizon / 2 + log1p(γ/κ) / γ`. The midpoint baseline uses the observed mid. The signal strategy uses the one-jump Markov estimate plus the causal OFI adjustment, limits the OFI adjustment to one tick and clips the combined fair value to the visible spread. The variance rate comes from training-only one-second midpoint changes in USD. The experiment uses fixed risk aversion, liquidity decay and risk horizon. Quotes round outward to the selected tick and rest at or outside the delayed best prices. The existing simulator applies feed and order-entry delays, FIFO priority and fees. [Avellaneda and Stoikov](https://math.nyu.edu/~avellane/HighFrequencyTrading.pdf)
+
+#### Full-session AAPL and IWM research results
+
+The checksum-verified July 30, 2019 Nasdaq session contained **282,229,684 records**. The pipeline exported **1,206,473 AAPL** and **1,625,766 IWM** regular-hours snapshots. The final 40% of elapsed snapshot time began at about **13:24 ET**. All 36 Markov states had a training path to an observed mid-price jump for both symbols. [Validation workflow and logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52506248437)
+
+Lower RMSE is better. Errors are in one-cent ticks. Forecasts at each horizon share the same evaluation rows.
+
+| Symbol | Future mid-price jumps | Held-out rows | Midpoint RMSE | Weighted midpoint RMSE | Markov RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AAPL | 1 | 187,278 | 0.5249 | 0.6105 | 0.5094 |
+| AAPL | 2 | 187,277 | 0.8011 | 0.8299 | 0.7797 |
+| AAPL | 5 | 187,270 | 1.3034 | 1.3210 | 1.2888 |
+| IWM | 1 | 328,521 | 0.5000 | 0.4615 | 0.4542 |
+| IWM | 2 | 328,513 | 0.7826 | 0.7308 | 0.7347 |
+| IWM | 5 | 328,319 | 1.0340 | 0.9933 | 0.9974 |
+
+The Markov estimate lowered next-jump RMSE by **3.0% for AAPL** and **9.2% for IWM** relative to the midpoint. The weighted midpoint had the lowest IWM error at two and five jumps.
+
+| Symbol | Same-window OFI test R² at 100 ms | At 1 s | At 10 s | Next-100 ms midpoint RMSE | Next-100 ms OFI RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AAPL | 0.1915 | 0.0773 | 0.0703 | 0.73255 | 0.73288 |
+| IWM | 0.0913 | 0.0533 | −0.4051 | 0.38265 | 0.38230 |
+
+The 100 ms OFI regression tracked contemporaneous price changes more closely than a constant in both symbols. Using trailing OFI to predict the next 100 ms produced nearly the same RMSE as carrying forward the midpoint. The negative IWM 10 s R² indicates that its fitted same-window regression underperformed the held-out mean benchmark at that horizon.
+
+The two quote policies used the same post-only FIFO execution, 10 μs delay per leg, 10 ms refresh interval, 100-share quote size, 500-share inventory cap, and 0.2 bps maker rebate. Marked PnL is in USD and includes ending inventory at the last regular-hours midpoint.
+
+| Symbol | Avellaneda–Stoikov fair value | Maker fills / shares | Ending shares | Gross marked PnL | Rebates | Net marked PnL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| AAPL | Midpoint | 649 / 43,137 | 29 | −406.00 | 180.48 | −225.52 |
+| AAPL | Markov + OFI | 503 / 33,532 | −96 | −189.62 | 140.30 | −49.32 |
+| IWM | Midpoint | 31 / 2,960 | −200 | −21.60 | 9.32 | −12.28 |
+| IWM | Markov + OFI | 29 / 2,760 | 0 | 17.00 | 8.69 | 25.69 |
+
+The audit checked **1,212 fills** for held-out timing, latency, fees and inventory. Repeating the signal-policy run produced byte-identical fill logs for both symbols. On a GitHub Actions AMD EPYC 7763 runner, each full-file quote replay took **5.89–6.04 s** with CSV fill output enabled. These are within-session results from one trading day using fixed A–S parameters. [Reproduction workflow](https://github.com/ruxhme/ultra-low-latency-order-book/tree/24cc6615807d7f7417e71cd35d31de2e19be377c)
+
 ### Live Coinbase market data
 
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
@@ -339,6 +402,8 @@ include/hft/              Core records, book, ring, metrics, feed/network interf
 src/order_book.cpp        Matching and order lifecycle
 src/feed/                 MoldUDP64, ITCH/BinaryFILE replay, GLIMPSE/SoupBinTCP, SBE header, pipeline
 src/sim/                  Historical quote simulation, FIFO fills, latency and fees
+src/research/             BBO export and Avellaneda–Stoikov quote policy
+research/                 OFI and Markov calibration, evaluation and signal export
 src/order_entry/ouch5.cpp Nasdaq OUCH 5.0 request and host response codec
 src/feed/coinbase_l2.cpp  Coinbase L2 JSON parser and sequence-checked book
 src/net/                  POSIX multicast receiver and Beast TLS/WebSocket client
