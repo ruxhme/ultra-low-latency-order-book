@@ -99,16 +99,18 @@ private:
         return false;
     }
 
-    bool active() const noexcept { return market_hours_ && trading_; }
+    bool active() const noexcept {
+        return market_hours_ && trading_ && now_ >= config_.window_start_ns && now_ < config_.window_end_ns;
+    }
 
     bool consume(const MarketEvent& event, const BookSnapshot& snapshot) {
         // Preserve record order if an exchange timestamp moves backwards.
         if (event.timestamp_ns < now_) ++result_.timestamp_regressions;
         const auto timestamp = std::max(now_, event.timestamp_ns);
-        if (!advance_before(timestamp)) return false;
+        const bool was_active = active();
+        if (!advance_before(std::min(timestamp, config_.window_end_ns))) return false;
         now_ = timestamp;
         last_record_ = event.sequence;
-        const bool was_active = active();
         if (event.message_type == 'S') {
             const auto code = event.payload[0];
             if (code == std::byte{'Q'}) {
@@ -333,7 +335,8 @@ SimulationResult simulate_itch(std::istream& archive, const SimulationConfig& co
         config.quote_interval_ns == 0 || config.quote_size == 0 ||
         config.inventory_limit < config.quote_size || !std::isfinite(config.maker_rebate_bps) ||
         !std::isfinite(config.taker_fee_bps) || std::abs(config.maker_rebate_bps) > 10'000 ||
-        config.taker_fee_bps < 0 || config.taker_fee_bps > 10'000)
+        config.taker_fee_bps < 0 || config.taker_fee_bps > 10'000 ||
+        config.window_start_ns >= config.window_end_ns)
         return {.error = "invalid simulation configuration"};
     return Simulator(config, sink, policy).run(archive);
 }

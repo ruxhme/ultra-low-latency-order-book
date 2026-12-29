@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <istream>
+#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -42,6 +43,7 @@ struct ItchReplayObserver {
     bool (*on_snapshot)(void*, std::uint64_t, std::span<const std::byte>,
                         const BookSnapshot&) noexcept{};
     bool include_trading_actions{};
+    bool include_stock_directory{};
 };
 
 inline constexpr std::size_t no_replay_book = static_cast<std::size_t>(-1);
@@ -81,6 +83,7 @@ struct ItchReplayBooksObserver {
     bool (*on_snapshot)(void*, std::size_t, std::uint64_t, std::span<const std::byte>,
                         const BookSnapshot&) noexcept{};
     bool include_trading_actions{};
+    bool include_stock_directory{};
 };
 
 // Reads the archive once and routes selected records by ITCH stock locate.
@@ -104,5 +107,10 @@ struct ItchReplayBooksObserver {
 [[nodiscard]] ItchReplayResult replay_itch_binary_file(
     std::istream& input, const ItchReplayConfig& config = {},
     ItchReplayObserver observer = {}) noexcept;
+
+// Writes a compact BinaryFILE for the selected book, preserving system events,
+// its directory and trading actions, and every displayed order mutation.
+[[nodiscard]] ItchReplayResult extract_itch_symbol(std::istream& input, std::ostream& output,
+                                                   std::string_view symbol);
 
 } // namespace hft::feed

@@ -240,7 +240,8 @@ bool register_symbol(ReplayContext& context, std::span<const std::byte> message,
     }
     result.stock_locate = locate;
     context.by_locate[locate] = slot;
-    return true;
+    return !context.observer.include_stock_directory || context.observer.on_snapshot == nullptr ||
+        observe_book(context, index, message, {});
 }
 
 bool observe_book(ReplayContext& context, std::size_t index,
@@ -432,7 +433,29 @@ ItchReplayResult replay_itch_binary_file(std::istream& input, const ItchReplayCo
     static_cast<ItchReplaySessionResult&>(result) = replay_itch_books(
         input, {&config, size}, {static_cast<ItchReplayBookResult*>(&result), size},
         {&observer, observer.on_snapshot != nullptr ? adapt_observer : nullptr,
-         observer.include_trading_actions});
+         observer.include_trading_actions, observer.include_stock_directory});
+    return result;
+}
+
+ItchReplayResult extract_itch_symbol(std::istream& input, std::ostream& output, std::string_view symbol) {
+    const auto write = [](void* opaque, std::uint64_t, std::span<const std::byte> message,
+                          const BookSnapshot&) noexcept {
+        auto& stream = *static_cast<std::ostream*>(opaque);
+        try {
+            stream.put(static_cast<char>(message.size() >> 8U));
+            stream.put(static_cast<char>(message.size() & 0xffU));
+            if (!message.empty())
+                stream.write(reinterpret_cast<const char*>(message.data()),
+                             static_cast<std::streamsize>(message.size()));
+            return stream.good();
+        } catch (...) {
+            return false;
+        }
+    };
+    auto result = replay_itch_binary_file(input, {.symbol = symbol, .compact_prices = true},
+                                         {&output, write, true, true});
+    if (result.status == ItchReplayStatus::Complete && !write(&output, 0, {}, {}))
+        result.status = ItchReplayStatus::ObserverRejected;
     return result;
 }
 

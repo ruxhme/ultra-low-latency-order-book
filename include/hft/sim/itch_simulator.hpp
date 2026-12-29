@@ -18,6 +18,8 @@ struct SimulationConfig {
     double maker_rebate_bps{0.2};
     double taker_fee_bps{0.3};
     bool take_on_cross{};
+    std::uint64_t window_start_ns{};
+    std::uint64_t window_end_ns{UINT64_MAX};
 };
 
 struct Fill {

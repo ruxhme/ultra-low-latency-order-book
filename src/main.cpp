@@ -1040,7 +1040,7 @@ bool write_simulated_fill(void* opaque, const hft::sim::Fill& fill) noexcept {
     return out.good();
 }
 
-int run_bbo_export(std::string_view path, std::string_view symbol) {
+int run_research_export(std::string_view path, std::string_view symbol, bool extract) {
     std::ifstream file;
     if (path != "-") file.open(std::string(path), std::ios::binary);
     if (path != "-" && !file) {
@@ -1048,6 +1048,17 @@ int run_bbo_export(std::string_view path, std::string_view symbol) {
         return 2;
     }
     auto& input = path == "-" ? std::cin : file;
+    if (extract) {
+        const auto replay = hft::feed::extract_itch_symbol(input, std::cout, symbol);
+        if (replay.status != hft::feed::ItchReplayStatus::Complete || !std::cout.flush()) {
+            std::cerr << "ITCH symbol extraction failed for " << symbol << " after " << replay.messages
+                      << " records (status " << static_cast<int>(replay.status) << ")\n";
+            return 1;
+        }
+        std::cerr << "itch_extract symbol=" << symbol << " source_records=" << replay.messages
+                  << " book_events=" << replay.book_events << '\n';
+        return 0;
+    }
     const auto result = hft::research::export_itch_bbo(input, symbol, std::cout);
     if (result.error != nullptr || result.replay.status != hft::feed::ItchReplayStatus::Complete ||
         !std::cout.flush()) {
@@ -1134,6 +1145,7 @@ int run_itch_simulation(std::string_view path, const hft::sim::SimulationConfig&
         << " feed_latency_ns=" << config.feed_latency_ns
         << " order_latency_ns=" << config.order_latency_ns
         << " quote_interval_ns=" << config.quote_interval_ns
+        << " window_start_ns=" << config.window_start_ns << " window_end_ns=" << config.window_end_ns
         << " quote_size=" << config.quote_size << " inventory_limit=" << config.inventory_limit
         << " crossing=" << (config.take_on_cross ? "take" : "reject")
         << " maker_rebate_bps=" << config.maker_rebate_bps
@@ -1210,6 +1222,8 @@ int parse_itch_simulation(int argc, char** argv) {
         } else if (option == "--feed-latency-ns" && parse_u64(value, number)) config.feed_latency_ns = number;
         else if (option == "--order-latency-ns" && parse_u64(value, number)) config.order_latency_ns = number;
         else if (option == "--quote-interval-ns" && parse_u64(value, number)) config.quote_interval_ns = number;
+        else if (option == "--window-start-ns" && parse_u64(value, number)) config.window_start_ns = number;
+        else if (option == "--window-end-ns" && parse_u64(value, number)) config.window_end_ns = number;
         else if (option == "--quote-size" && parse_u64(value, number) && number <= UINT32_MAX)
             config.quote_size = static_cast<std::uint32_t>(number);
         else if (option == "--inventory-limit" && parse_u64(value, number) && number <= UINT32_MAX)
@@ -1241,9 +1255,11 @@ void usage(const char* program) {
               << "         [--max-orders N]\n"
               << "  " << program << " replay-itch <BinaryFILE|-> --all-symbols [--max-orders N]\n"
               << "  " << program << " export-itch-bbo <BinaryFILE|-> --symbol SYMBOL\n"
+              << "  " << program << " extract-itch-symbol <BinaryFILE|-> --symbol SYMBOL\n"
               << "  " << program << " simulate-itch <BinaryFILE|-> --symbol SYMBOL\n"
               << "         [--feed-latency-ns N] [--order-latency-ns N] [--quote-interval-ns N]\n"
               << "         [--quote-size N] [--inventory-limit N] [--crossing reject|take]\n"
+              << "         [--window-start-ns N] [--window-end-ns N]\n"
               << "         [--maker-rebate-bps BPS] [--taker-fee-bps BPS] [--fills-csv]\n"
               << "         [--signals FILE [--fair-value mid|signal] [--gamma N] [--kappa N]\n"
               << "          [--risk-horizon-s N] [--tick-price4 N]]\n"
@@ -1330,12 +1346,12 @@ int main(int argc, char** argv) {
         }
         return run_feed_benchmark(packets);
     }
-    if (mode == "export-itch-bbo") {
+    if (mode == "export-itch-bbo" || mode == "extract-itch-symbol") {
         if (argc != 5 || std::string_view(argv[3]) != "--symbol" || std::string_view(argv[4]).empty()) {
             usage(argv[0]);
             return 2;
         }
-        return run_bbo_export(argv[2], argv[4]);
+        return run_research_export(argv[2], argv[4], mode == "extract-itch-symbol");
     }
     if (mode == "simulate-itch") {
         if (argc < 3) {
