@@ -1,0 +1,21 @@
+name: Public LOBSTER L1–L10 validation
+on:
+  push:
+    branches: [codex/lobster-depth-validation]
+permissions:
+  contents: read
+jobs:
+  depth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the LOBSTER depth verifier
+        run: |
+          sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo apt-get install -y -qq libboost-dev libssl-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4 --target verify_lobster_depth
+          ctest --test-dir build --output-on-failure -R hft_lobster_depth_fixture
+      - name: Verify all public AAPL, MSFT and SPY samples
+        run: python3 scripts/verify_lobster_samples.py --verifier build/verify_lobster_depth --cache build/lobster
