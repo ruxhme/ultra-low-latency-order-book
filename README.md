@@ -53,6 +53,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Historical strategy simulation | Single-symbol FIFO shadow quotes, independent feed and order-entry delays, an inventory cap, maker rebates, optional best-level taker fills and a fill CSV. |
 | Microstructure research | Event-level OFI, absorbing-Markov micro-price, and held-out Avellaneda–Stoikov quotes replayed through the FIFO simulator. |
 | Statistical strategy audit | Expanding, purged and embargoed walk-forward fits, a fixed trial grid, session-level Deflated Sharpe, reconciled PnL, and 100 ms / 1 s fill markouts. |
+| Event-by-event depth verification | Exact bid and ask prices and share quantities at all ten ranks on public LOBSTER samples. A separate full ITCH 5.0 replay also checks order counts. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -344,6 +345,37 @@ Each mode ran three times in alternating order on the same GitHub-hosted Intel X
 | --- | ---: | ---: | ---: |
 | AAPL and IWM on the same runner | 5.24 s (5.21–5.24) | 53.88 | 8.9 MiB |
 | All 8,849 symbols | 128.57 s (123.29–130.11) | 2.20 | 288.9 MiB |
+
+### LOBSTER depth validation
+
+The public June 21, 2012 LOBSTER samples cover AAPL, MSFT and SPY from **09:30 to 10:30 ET**. The verifier seeds the production C++ book from the first L50 snapshot, applies the subsequent L50 messages as aggregate price-level events, and compares every bid and ask price and share count at **L1–L10** before using any depth from that row. When a visible level disappears, an L50 snapshot can supply the single newly exposed rank-50 price. The verifier also aligns every L30 event by exact decimal timestamp, type, order ID, size, price and side in file order and compares the reconstructed L1–L10 against its published snapshot. The opening checkpoint is counted separately. Hidden executions leave displayed depth unchanged. [Public samples](https://php.lobsterdata.com/info/DataSamples.php) · [LOBSTER CSV specification](https://php.lobsterdata.com/info/DataStructure.php)
+
+| Symbol | L50 rows replayed after seed | L30 updates cross-checked | Rank-50 boundary entries | L1–L10 mismatches |
+| --- | ---: | ---: | ---: | ---: |
+| AAPL | 91,996 | 86,615 | 29,512 | 0 |
+| MSFT | 141,506 | 140,306 | 843 | 0 |
+| SPY | 1,154,736 | 1,152,692 | 4,594 | 0 |
+| **Total** | **1,388,238** | **1,379,613** | **34,949** | **0** |
+
+This validates the production book's displayed-depth transitions using LOBSTER's normalized messages and published depth. The June 2012 source is from the historical ITCH 4.1 period. Same-day raw-feed parity requires an authorized copy of that capture and an ITCH 4.1 reader. Nasdaq's public samples did not provide the matching raw capture. [LOBSTER product information](https://data.lobsterdata.com/info/docs/legal/LOBSTER_productInformation.pdf) · [Nasdaq historical ITCH access](https://m.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/ITCHFTP.pdf) · [LOBSTER validation run](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52554997820)
+
+The independent raw-feed check used the checksum-verified **July 30, 2019** Nasdaq ITCH 5.0 archive. A second reader decoded the wire fields independently and maintained its own reference book. It matched the production replay at each displayed order update, including occupied prices, share quantities and order counts at all ten ranks on both sides. The feed contained **282,229,684 records**. [Raw ITCH validation run](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52554110519)
+
+| Symbol | Raw ITCH depth comparisons | Mismatches | Ending live orders |
+| --- | ---: | ---: | ---: |
+| AAPL | 1,299,187 | 0 | 0 |
+| MSFT | 1,206,900 | 0 | 0 |
+| SPY | 2,108,264 | 0 | 0 |
+| **Total** | **4,614,351** | **0** | **0** |
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --parallel --target verify_lobster_depth verify_itch_session
+python3 scripts/verify_lobster_samples.py --verifier build/verify_lobster_depth
+./build/verify_itch_session build/session.itch AAPL MSFT SPY --depth-10
+```
+
+The sample script verifies SHA-256 pins for the six ZIP files and extracts one symbol's CSVs at a time. The downloads and temporary CSVs stay under the selected cache directory. The regular test suite also verifies that an altered L10 quantity fails the comparison.
 
 ### Queue-aware historical simulator
 
