@@ -50,6 +50,7 @@ The ITCH 5.0 dispatcher recognizes all 23 message types in Nasdaq's specificatio
 | Price and order storage | 64-bit integer ticks over a configured dense range, flat level arrays, hierarchical bitmap, intrusive order links, preallocated ID table; wide-tick test. |
 | Binary market-data pipeline | UDP multicast, Linux `recvmmsg`, MoldUDP64 sequencing and bounded retransmission recovery, all 23 ITCH 5.0 type IDs, 64-byte event ring, atomic packet batches, and a bounded ordered retry buffer for event-ring backpressure; every type, malformed-size, and retry path tested. |
 | Historical exchange-data replay | Buffered Nasdaq BinaryFILE framing, complete session and truncation checks, ITCH validation, and exact reconstruction of selected or all Stock Directory books in one pass. Fixture tests cover non-seekable input and interleaved symbols. |
+| Historical strategy simulation | Single-symbol FIFO shadow quotes, independent feed and order-entry delays, an inventory cap, maker rebates, optional best-level taker fills and a fill CSV. |
 | Feed redundancy and snapshot bootstrap | Optional second multicast lane shares the sequence pipeline, suppresses overlap and tolerates a malformed copy; GLIMPSE messages build a private book and hand off at the `G` marker sequence. Pipeline overlap, malformed-packet atomicity, snapshot restore and cutoff tests cover the offline path. |
 | Native order-entry protocol | Bounded OUCH 5.0 encoders for enter/replace/cancel, all 17 host response layouts in Nasdaq's October 2025 specification, and a SoupBinTCP NTF login/order session; framing, authentication handshake, risk rejection, reports and heartbeat are tested against a local mock server. |
 | Measurement | Direct book benchmark, a warmed threaded SPSC-to-matcher benchmark, and a synthetic MoldUDP64/ITCH-to-atomic-SPSC feed benchmark; p50/p99/p99.9 from a fixed-memory log-linear histogram. This is a custom approximation, not the HdrHistogram library. |
@@ -277,6 +278,44 @@ Each mode ran three times in alternating order on the same GitHub-hosted Intel X
 | AAPL and IWM on the same runner | 5.24 s (5.21–5.24) | 53.88 | 8.9 MiB |
 | All 8,849 symbols | 128.57 s (123.29–130.11) | 2.20 | 288.9 MiB |
 
+### Queue-aware historical simulator
+
+`simulate-itch` scans one Nasdaq BinaryFILE session, reconstructs the selected symbol's displayed book, and simulates one bid and one ask joining the delayed best prices. The strategy starts during regular market hours when the symbol is trading. Each eligible observation queues a quote update after the configured order-entry delay. Quote refreshes occur on incoming observations at least `--quote-interval-ns` apart. An unchanged resting price retains priority. Price changes cancel and repost at exchange arrival. The simulator clears outstanding quotes and pending actions at a halt or the end of regular market hours.
+
+```sh
+./build/hft simulate-itch build/session.itch --symbol AAPL \
+  --feed-latency-ns 10000 --order-latency-ns 10000 --quote-interval-ns 10000000 \
+  --quote-size 100 --inventory-limit 500 --maker-rebate-bps 0.2 --taker-fee-bps 0.3 \
+  --crossing reject --fills-csv > aapl-fills.csv
+```
+
+Pass `-` for stdin. With `--fills-csv`, fill rows go to stdout and the run summary goes to stderr. The CSV includes source-record ordinal, source observation time, order arrival and fill times, the last public record seen at order arrival, price in ITCH Price(4) units, shares, liquidity side, signed fees, and inventory. The default fee rates are illustrative basis-point inputs. The summary marks ending inventory at the last valid two-sided midpoint during active trading. Net marked PnL adds earned rebates and subtracts paid fees from the gross mark. It includes any open inventory at the mark.
+
+- **FIFO fills.** The simulated order sits behind every displayed order resting at its price on arrival. Public order IDs track which cancellations, deletions, replacements and executions deplete the volume ahead. A replacement joins at its new arrival priority. After the queue ahead clears, maker fills require a subsequent execution against an order behind the simulated quote. An execution with a price field qualifies for a fill only when it is printable and the execution price matches the quote. Each simulated fill is capped by both the public execution size and the remaining quote size.
+- **Timing.** Historical records take priority over scheduled events at the same timestamp, followed by exchange arrivals and then delayed feed observations. The feed delivers the final snapshot for each timestamp. A backwards timestamp is clamped to the last observed time so archive order is preserved and the count is reported.
+- **Crossing and accounting.** `--crossing reject` models post-only behavior. `--crossing take` models an IOC against the best opposite price when a stale quote crosses on arrival. IOC size is limited to displayed shares at that price, with prior simulated taker shares debited until that historical level empties. Both modes keep inventory within the configured limit.
+- **Model scope.** Fills are counterfactual and leave the historical book intact. The model uses displayed liquidity and exchange record order. It excludes hidden liquidity, market impact, and order-response latency. Recorded executions that never reach an order behind the quote yield no maker fill. Treat PnL as a simulation outcome for the specified assumptions.
+
+#### AAPL full-session simulation
+
+Each run scanned all **282,229,684 records** in the checksum-verified July 30, 2019 Nasdaq archive and simulated AAPL during regular market hours. The independent public-book verifier matched **1,299,187 AAPL book updates**, and the public book ended empty. A separate audit traced **31,072 maker fills** and **1,548 taker fills** across the five scenarios to the original records. It checked whether older displayed orders were still resting at each maker fill, verified the maker execution prices and quantities, and checked taker prices against displayed best prices. It also recomputed fees and verified the simulated latency and inventory limits. Repeating the 10 μs case produced byte-identical fill CSVs. [Validation workflow and logs](https://github.com/ruxhme/ultra-low-latency-order-book/actions/runs/52503281591)
+
+The strategy used 100-share quotes, a 500-share absolute inventory cap, and a 10 ms minimum quote refresh interval. Each latency below applies separately to feed delivery and order entry. The fee assumptions were a 0.2 bps maker rebate and a 0.3 bps taker fee. All PnL figures are in USD and include ending inventory valued at the last regular-hours midpoint of **$208.87**.
+
+| Latency per leg | Crossing policy | Maker fills / shares | Taker fills / shares | Ending shares | Gross marked PnL | Maker rebates | Taker fees | Net marked PnL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 μs | Post-only | 6,825 / 392,931 | 0 / 0 | −477 | −926.51 | 1,639.57 | 0.00 | 713.06 |
+| 100 μs | Post-only | 6,366 / 371,340 | 0 / 0 | −298 | −1,115.14 | 1,549.48 | 0.00 | 434.34 |
+| 1 ms | Post-only | 6,134 / 358,230 | 0 / 0 | −466 | −960.71 | 1,494.76 | 0.00 | 534.05 |
+| 5 ms | Post-only | 5,839 / 341,972 | 0 / 0 | −500 | −708.31 | 1,426.94 | 0.00 | 718.63 |
+| 5 ms | Best-level IOC on cross | 5,908 / 348,343 | 1,548 / 141,241 | −366 | −1,910.73 | 1,453.40 | 883.95 | −1,341.27 |
+
+Post-only fill volume fell **13.0%** between 10 μs and 5 ms and crossing rejections rose from **0** to **1,511**. Net marked PnL varied across the sweep. Every scenario had negative gross marked PnL before fees and rebates. The positive post-only results depended on the assumed rebate.
+
+The five scenarios and repeated baseline took **3.68–3.73 s** each on a GitHub Actions AMD EPYC 9V45 runner with GCC 13.3 in Release mode, peaking at **10.8 MiB RSS**. That is **75.65–76.74 million archive records/s** for a full-file scan with one symbol simulated. Timing used the uncompressed file, after a separate verification pass, with fill CSV output enabled. Download, decompression, and audit ran outside the timed passes. [Audit implementation and commands](https://github.com/ruxhme/ultra-low-latency-order-book/tree/a1e53d58549bb515063bc82b8c030af6ec835553)
+
+### Live Coinbase market data
+
 `live` connects to Coinbase Advanced Trade's public market-data WebSocket without API credentials or order-entry permissions. It prints the initial book and trade snapshots, then periodic top-of-book, L2 update rate, trade rate, and local decode/apply-latency telemetry. The initial BTC-USD Level 2 snapshot can be several megabytes, so the client allows bounded 16 MiB WebSocket messages. It reconnects with exponential backoff and never treats an old book as current after a disconnect. This is an internet-facing JSON market-data feed, not a colocated direct feed or a low-latency benchmark path. The live adapter has only been verified for one product per process.
 
 ### Recorded public-feed session
@@ -299,6 +338,7 @@ Each mode ran three times in alternating order on the same GitHub-hosted Intel X
 include/hft/              Core records, book, ring, metrics, feed/network interfaces
 src/order_book.cpp        Matching and order lifecycle
 src/feed/                 MoldUDP64, ITCH/BinaryFILE replay, GLIMPSE/SoupBinTCP, SBE header, pipeline
+src/sim/                  Historical quote simulation, FIFO fills, latency and fees
 src/order_entry/ouch5.cpp Nasdaq OUCH 5.0 request and host response codec
 src/feed/coinbase_l2.cpp  Coinbase L2 JSON parser and sequence-checked book
 src/net/                  POSIX multicast receiver and Beast TLS/WebSocket client
