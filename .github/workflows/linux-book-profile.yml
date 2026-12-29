@@ -1,0 +1,52 @@
+name: Linux STL and slab hardware profile
+on:
+  push:
+    branches: [codex/linux-book-profile]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Linux profiler and build the instrumentable binary
+        run: |
+          sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo apt-get install -y -qq libboost-dev libssl-dev perl
+          uname -a
+          lscpu
+          perf --version
+          c++ --version | head -n 1
+          cat /proc/sys/kernel/perf_event_paranoid
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHFT_PROFILE_FRAME_POINTERS=ON
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+          git init --quiet build/flamegraph
+          git -C build/flamegraph remote add origin https://github.com/brendangregg/FlameGraph.git
+          git -C build/flamegraph fetch -q --depth 1 origin 41fee1f99f9276008b7cd112fca19dc3ea84ac32
+          git -C build/flamegraph checkout -q --detach FETCH_HEAD
+      - name: Reserve explicit HugeTLB pages in the disposable VM
+        run: |
+          sudo sysctl -w vm.nr_hugepages=128
+          grep -E 'HugePages_Total|HugePages_Free|Hugepagesize' /proc/meminfo
+          test "$(awk '/HugePages_Free/{print $2}' /proc/meminfo)" -ge 96
+      - name: Compare matched tail latency, PMU counters and stacks
+        run: |
+          sudo python3 benchmarks/profile_books.py --binary build/hft_book_profile --flamegraph build/flamegraph --output build/profile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-book-profile
+          path: |
+            build/profile/*.svg
+            build/profile/*.csv
+            build/profile/*.json
+            build/profile/*.folded
+            build/profile/perf-*/*.csv
+            build/profile/perf-*/*.out
+          if-no-files-found: error
+      - name: Emit the publishable flame graph bundle
+        run: |
+          cd build/profile
+          tar -czf ../publish.tgz summary.json slab-base.svg slab-hugetlb.svg stl-base.svg stl-hugetlb.svg
+          base64 -w 1000 ../publish.tgz | sed 's/^/PROFILE_BUNDLE /'
