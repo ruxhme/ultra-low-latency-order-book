@@ -1,0 +1,25 @@
+name: Linux profiling capability probe
+on:
+  push:
+    branches: [codex/linux-profiling-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm]
+    steps:
+      - name: Check PMU and page backing
+        run: |
+          uname -a
+          lscpu
+          grep -E 'Huge|MemAvailable' /proc/meminfo
+          ls /sys/bus/event_source/devices
+          test -x "$(command -v perf)" && perf --version || true
+          sudo perf stat -x, -e cycles:u,instructions:u,branches:u,branch-misses:u,L1-dcache-loads:u,L1-dcache-load-misses:u,LLC-loads:u,LLC-load-misses:u,dTLB-loads:u,dTLB-load-misses:u,task-clock,page-faults,context-switches -- python3 -c 'print(sum(range(2000000)))' || true
+          sudo sysctl -w vm.nr_hugepages=128 || true
+          grep -E 'Huge|MemAvailable' /proc/meminfo
+          sudo perf record -q -e cpu-clock:u -o /tmp/probe-perf.data -F 499 -g -- python3 -c 'print(sum(range(5000000)))' && sudo perf script -i /tmp/probe-perf.data | head -15 || true
